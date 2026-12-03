@@ -1,0 +1,107 @@
+// scalar_encode / scalar_encode_1 / scalar_decode / scalar_decode_12 against
+// FIPS 203 ByteEncode_d / ByteDecode_d (Algorithms 5 and 6) for the
+// ML-KEM-1024 widths d = 1 (message), 5 (d_v), 11 (d_u), 12 (keys).
+
+enable_experimental;
+import "Layers.cry";
+import "Hom.cry";
+import "Codec.cry";
+import "SpecPrivate.cry" as Spec;
+
+m <- llvm_load_module "build/ml_kem.bc";
+
+let scalar_ptr s = do {
+    p <- llvm_alloc (llvm_alias "struct.ossl_ml_kem_scalar_st");
+    llvm_points_to p (llvm_struct_value [llvm_term s]);
+    return p;
+};
+
+let encode_spec bits nbytes pre post = do {
+    s <- llvm_fresh_var "s" (llvm_array 256 (llvm_int 16));
+    llvm_precond {{ pre s }};
+    sp <- scalar_ptr s;
+    out <- llvm_alloc (llvm_array nbytes (llvm_int 8));
+    llvm_execute_func [out, sp, llvm_term {{ `bits : [32] }}];
+    llvm_points_to out (llvm_term {{ post s }});
+};
+
+let decode_spec bits nbytes post = do {
+    b <- llvm_fresh_var "b" (llvm_array nbytes (llvm_int 8));
+    bp <- llvm_alloc_readonly (llvm_array nbytes (llvm_int 8));
+    llvm_points_to bp (llvm_term b);
+    out <- llvm_alloc (llvm_alias "struct.ossl_ml_kem_scalar_st");
+    llvm_execute_func [out, bp, llvm_term {{ `bits : [32] }}];
+    llvm_points_to out (llvm_struct_value [llvm_term {{ post b }}]);
+};
+
+llvm_verify m "scalar_encode" [] false
+    (encode_spec 5 160 {{ fitsBits`{5} }} {{ encodeD`{5} }}) z3;
+llvm_verify m "scalar_encode" [] false
+    (encode_spec 11 352 {{ fitsBits`{11} }} {{ encodeD`{11} }}) z3;
+llvm_verify m "scalar_encode" [] false
+    (encode_spec 12 384 {{ reduced }} {{ encode12bv }}) z3;
+
+llvm_verify m "scalar_encode_1" [] false (do {
+    s <- llvm_fresh_var "s" (llvm_array 256 (llvm_int 16));
+    llvm_precond {{ fitsBits`{1} s }};
+    sp <- scalar_ptr s;
+    out <- llvm_alloc (llvm_array 32 (llvm_int 8));
+    llvm_execute_func [out, sp];
+    llvm_points_to out (llvm_term {{ encodeD`{1} s }});
+}) z3;
+
+llvm_verify m "scalar_decode" [] false (decode_spec 5 160 {{ decodeD`{5} }}) z3;
+llvm_verify m "scalar_decode" [] false (decode_spec 11 352 {{ decodeD`{11} }}) z3;
+
+llvm_verify m "scalar_decode_12" [] false (do {
+    b <- llvm_fresh_var "b" (llvm_array 384 (llvm_int 8));
+    bp <- llvm_alloc_readonly (llvm_array 384 (llvm_int 8));
+    llvm_points_to bp (llvm_term b);
+    out <- llvm_alloc (llvm_alias "struct.ossl_ml_kem_scalar_st");
+    llvm_execute_func [out, bp];
+    llvm_return (llvm_term {{ if decode12Valid b then 1 else 0 : [32] }});
+    llvm_conditional_points_to {{ decode12Valid b }} out
+        (llvm_struct_value [llvm_term {{ decode12bv b }}]);
+}) z3;
+
+// The 12-bit results above equal the spec: encode12bv s == ByteEncode12
+// (toSpec s) for reduced s, and decode12bv b == fromSpec (ByteDecode12 b)
+// when the modulus check passes.
+// encOK / decOK are checked by run.sh with `:exhaust` (4096 cases each).
+enc_ok <- prove_print (admit "encOK: exhaustively checked by run.sh (Cryptol :exhaust encOKx)")
+    {{ \x -> encOK x == True }};
+dec_ok <- prove_print (admit "decOK: exhaustively checked by run.sh (Cryptol :exhaust decOKx)")
+    {{ \f -> decOK f == True }};
+enc_hyps <- prove_print (do { goal_eval_unint ["encOK"]; simplify (addsimp enc_ok empty_ss); w4_unint_z3 ["encOK"]; })
+    {{ \s -> encHyps s }};
+dec_hyps <- prove_print (do { goal_eval_unint ["decOK"]; simplify (addsimp dec_ok empty_ss); w4_unint_z3 ["decOK"]; })
+    {{ \b -> decHyps b }};
+
+// Name the spec's per-coefficient conversions so the solver can treat them
+// as uninterpreted. Each rule is true by definition.
+let by_definition name = do {
+    unfolding [name]; beta_reduce_goal; simplify (cryptol_ss ()); w4;
+};
+tb <- prove_print (by_definition "toBitVec12")
+    {{ \(f : Z 3329) -> (fromInteger (fromZ f) : [12]) == toBitVec12 f }};
+tz <- prove_print (by_definition "toZq12")
+    {{ \(f : [12]) -> (fromInteger (toInteger f) : Z 3329) == toZq12 f }};
+fz <- prove_print (by_definition "fromZ16")
+    {{ \(z : Z 3329) -> (fromInteger (fromZ z) : [16]) == fromZ16 z }};
+
+prove_print (do {
+    unfolding ["encode12", "ByteEncode12"];
+    simplify (addsimp tb empty_ss);
+    s <- goal_intro "s";
+    goal_insert_and_specialize enc_hyps [s];
+    w4_unint_z3 ["toBitVec12", "toI"];
+}) {{ \s -> reduced s ==> encode12 s == encode12bv s }};
+
+prove_print (do {
+    unfolding ["decode12", "ByteDecode12", "fromSpec"];
+    simplify (addsimps [tz, fz] empty_ss);
+    b <- goal_intro "b";
+    goal_insert_and_specialize dec_hyps [b];
+    w4_unint_z3 ["toZq12", "fromZ16"];
+}) {{ \b -> decode12Valid b ==> decode12 b == decode12bv b }};
+print "codecs proved";

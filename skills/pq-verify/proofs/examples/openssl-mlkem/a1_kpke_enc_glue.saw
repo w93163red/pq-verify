@@ -1,0 +1,34 @@
+// encM == FIPS 203 K-PKE.Encrypt (a1_KPKE.cry: EncryptT), included by
+// a1_kpke.saw after a1_kpke_dec_glue.saw (glue_solver, spec_fns).
+
+print "step: encrypt glue";
+// The glue at the Integer instance, every parameter and piece uninterpreted.
+time (prove_print (glue_solver ["noiseE", "ntt", "invNtt", "innerM", "addPoly", "ddAdd", "encU1", "encV1",
+    "absI", "redI", "noiseSI", "nttSI", "invSI", "dotSI", "addSI", "muSI", "encUSI", "encVSI"])
+    {{ \t mm msg r -> encGlueP primsEI t mm msg r }});
+// At the FIPS 203 parameters the abstract spec is EncryptT.
+let enc_spec_fns = concat spec_fns ["SamplePolyCBD", "PRF", "ByteEncode", "ByteDecode", "toSpecV"];
+time (prove_print (glue_solver enc_spec_fns) {{ encSpecPZ }});
+time (prove_print (glue_solver enc_spec_fns) {{ encSpecROk }});
+
+print "step: encrypt Z q facts";
+let zq_fns_e = ["toZ16", "compressC", "reduce_once", "Decompress", "Compress", "ByteEncode", "ByteDecode"];
+time (prove_print (glue_solver zq_fns_e) {{ \a b -> encFadd a b }});
+// ByteDecode`{1} is interpreted here: the per-bit facts read msg bit by bit.
+time (prove_print (glue_solver ["toZ16", "reduce_once", "Decompress"]) {{ \v msg -> encFdd v msg }});
+// ByteEncode interpreted (bit shuffling). z3 ran past 15 minutes on
+// encFencU (with ByteEncode interpreted or not); yices takes seconds.
+let zq_fns_enc = ["toZ16", "compressC", "Compress"];
+time (prove_print (w4_unint_yices zq_fns_enc) {{ \u -> encFencU u }});
+time (prove_print (w4_unint_yices zq_fns_enc) {{ \v -> encFencV v }});
+time (prove_print (glue_solver ["cbdMirror", "SamplePolyCBD", "PRF", "toSpecV", "reduced"]) {{ \r n -> encFnoise r n }});
+// cbdFact for every 128-byte buffer, from the CBD link lemmas of
+// a1_Sample.cry (a1_sample_check.sh also checks them in Cryptol).
+cbd_bits <- time (prove_print (w4_unint_z3 []) {{ \b -> cbdBitsOk b }});
+cbd_spec <- time (prove_print (w4_unint_z3 []) {{ \b -> cbdSpecOk b }});
+time (prove_print (do {
+    unfolding ["cbdFact", "toSpecV"];
+    simplify (addsimps [cbd_bits, cbd_spec] empty_ss);
+    w4_unint_yices [];  // z3 ran past 20 minutes; yices about 12 s
+}) {{ \b -> cbdFact b }});
+print "encrypt glue proved";

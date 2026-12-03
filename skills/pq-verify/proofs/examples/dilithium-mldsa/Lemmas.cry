@@ -1,0 +1,283 @@
+/*
+ * What the C arithmetic means in Z q, and the lemmas that tie Model.cry
+ * (bit-exact) to Layered.cry (FIPS 204 Algorithms 41 and 42).
+ *
+ * A C int32_t x stands for toZ x, its signed value mod q. Three kinds of
+ * lemma, each marked below:
+ *   cross     one C operation, bitvector to Z q. cvc5 with
+ *             --solve-bv-as-int=sum (bin/cvc5) proves each in well under a
+ *             second; z3 and plain cvc5 time out even on toZ (x + y).
+ *   bv        bitvector only (bitwuzla).
+ *   glue      "hypotheses ==> claim", hypotheses being instances of the
+ *             lemmas above, with mont, toZ, toZ64 (and for the passes every
+ *             ring operation) uninterpreted (z3).
+ */
+module Lemmas where
+
+import Layered
+import Model
+import Spec87 as Spec
+
+toZ : [32] -> Z q
+toZ x = fromInteger (toSignedInteger x)
+
+toZ64 : [64] -> Z q
+toZ64 x = fromInteger (toSignedInteger x)
+
+// -b < x < b, signed.
+inB : [32] -> [32] -> Bit
+inB b x = ((- b) <$ x) && (x <$ b)
+
+inB64 : [64] -> [64] -> Bit
+inB64 b x = ((- b) <$ x) && (x <$ b)
+
+within : [32] -> Poly -> Bit
+within b a = all (inB b) a
+
+toSpec : Poly -> [256](Z q)
+toSpec a = map toZ a
+
+type Q = 8380417
+MONTB = 2^^31 * 8380417 : [64]
+
+// 2^-32 mod q, written out because SAW cannot evaluate `recip` on Z q.
+// lemmas.saw checks montInv * mont32 == 1.
+montInv : Z q
+montInv = 8265825
+
+/* ---------- montgomery_reduce ---------- */
+
+// bv: for |a| < 2^31 q, a - t q is a multiple of 2^32 and |a - t q| / 2^32 < q.
+// (reduce.c allows |a| <= 2^31 q; a = 2^31 q gives r = q.)
+montExact : [64] -> Bit
+montExact a = inB64 MONTB a ==>
+  ((((sext (mont a)) : [64]) << 32) == a - sext (drop`{32} a * QINV) * `Q
+   /\ inB `Q (mont a))
+
+// cross
+crossSub64 : [64] -> [64] -> Bit
+crossSub64 u v = (inB64 (2^^62) u /\ inB64 (2^^62) v) ==> (toZ64 (u - v) == toZ64 u - toZ64 v)
+
+// cross
+crossMulQ : [32] -> Bit
+crossMulQ t = toZ64 ((sext t : [64]) * `Q) == 0
+
+// cross
+crossShlInv : [32] -> Bit
+crossShlInv r = toZ r == toZ64 ((sext r : [64]) << 32) * montInv
+
+// glue: the Montgomery relation r = a * 2^-32 mod q, |r| < q.
+montOkInv : [64] -> Bit
+montOkInv a = inB64 MONTB a ==> (toZ (mont a) == toZ64 a * montInv /\ inB `Q (mont a))
+
+/* ---------- mont (c * y) for a table constant c ---------- */
+
+// cross, for c > 0. cvc5 finishes this in about 0.2 s for every table
+// constant, but does not finish c * y * 2^-32 for some c, or c * y with
+// some negative c (-518909 is one). So the cross step is this product
+// alone, a negative c goes through -c (negMul, crossNeg64), and the factor
+// 2^-32 is Z q algebra (posChain, negChain).
+crossMulC : [32] -> [32] -> Bit
+crossMulC c y = toZ64 (sext c * sext y) == fromInteger (toSignedInteger c) * toZ y
+
+// cross
+crossNeg64 : [64] -> Bit
+crossNeg64 u = inB64 (2^^62) u ==> (toZ64 (- u) == - toZ64 u)
+
+// Z q only, over atoms x = toZ (mont (c y)), b = toZ64 (c y), y = toZ y.
+posChain : Z q -> Z q -> Z q -> Z q -> Z q -> Bit
+posChain s k x b y = (x == b * montInv /\ b == k * y) ==> x == s * y
+
+// Z q only; bn = toZ64 (c y), b = toZ64 (-c y), k = -c.
+negChain : Z q -> Z q -> Z q -> Z q -> Z q -> Z q -> Bit
+negChain s k x bn b y = (x == bn * montInv /\ bn == - b /\ b == k * y) ==> x == s * y
+
+// bv
+negMul : [32] -> [32] -> Bit
+negMul c y = (sext c * sext y : [64]) == - (sext (- c) * sext y)
+
+// bv: |c| < q/2, so c * y is in mont's range for every int32 y.
+mulBound : [32] -> [32] -> Bit
+mulBound c y = inB64 MONTB (sext c * sext y)
+
+/* ---------- butterfly facts, over any carrier ---------- */
+
+// For c = s * 2^32 mod+- q: toR (mont (c * y)) is s * y, and |.| < q.
+mulMontOkG : {r} (Eq r) => ([32] -> r) -> Ops r -> [32] -> r -> [32] -> Bit
+mulMontOkG toR R c s y =
+  toR (mont (sext c * sext y)) == R.mul s (toR y) /\ inB `Q (mont (sext c * sext y))
+
+addOkG : {r} (Eq r) => ([32] -> r) -> Ops r -> [32] -> [32] -> Bit
+addOkG toR R x y = (inB (2^^30) x /\ inB (2^^30) y) ==> (toR (x + y) == R.add (toR x) (toR y))
+
+subOkG : {r} (Eq r) => ([32] -> r) -> Ops r -> [32] -> [32] -> Bit
+subOkG toR R x y = (inB (2^^30) x /\ inB (2^^30) y) ==> (toR (x - y) == R.sub (toR x) (toR y))
+
+// The Z q instances: what mont.saw (glue) and lemmas.saw (cross) prove.
+mulMontOk : [32] -> Z q -> [32] -> Bit
+mulMontOk c s y = mulMontOkG toZ ringZ c s y
+
+addOk : [32] -> [32] -> Bit
+addOk x y = addOkG toZ ringZ x y
+
+subOk : [32] -> [32] -> Bit
+subOk x y = subOkG toZ ringZ x y
+
+/* ---------- one ntt pass ---------- */
+
+// Before pass l every |a[i]| < (l + 1) q; each pass adds at most q.
+nttBound : [3] -> [32]
+nttBound l = (zext l + 1) * `Q
+
+nttLayerOkG : {r} (Eq r) => ([32] -> r) -> Ops r -> [3] -> Poly -> Bit
+nttLayerOkG toR R l a = within (nttBound l) a ==>
+  (map toR (nttLayer l a) == specNttLayerG R l (map toR a)
+   /\ within (nttBound l + `Q) (nttLayer l a))
+
+// glue: mulMontOk, addOk and subOk at every butterfly.
+nttLayerFromG : {r} (Eq r) => ([32] -> r) -> Ops r -> [3] -> Poly -> Bit
+nttLayerFromG toR R l a = all cellOk [0 .. 255 : [9]] ==> nttLayerOkG toR R l a
+  where
+    cellOk i = mulMontOkG toR R (zetasC @ m) (R.zeta m) (a @ jl)
+               /\ addOkG toR R (a @ j) t /\ subOkG toR R (a @ j) t
+      where
+        (j, jl, m) = nttCell l i
+        t = mont (sext (zetasC @ m) * sext (a @ jl))
+
+/* ---------- one invntt_tomont pass ---------- */
+
+// Before pass l every |a[i]| < 2^l q: sums double, products stay below q.
+invBound : [3] -> [32]
+invBound l = `Q << l
+
+invLayerOkG : {r} (Eq r) => ([32] -> r) -> Ops r -> [3] -> Poly -> Bit
+invLayerOkG toR R l a = within (invBound l) a ==>
+  (map toR (invLayer l a) == specInvLayerG R l (map toR a)
+   /\ within (invBound l << 1) (invLayer l a))
+
+invLayerFromG : {r} (Eq r) => ([32] -> r) -> Ops r -> [3] -> Poly -> Bit
+invLayerFromG toR R l a = all cellOk [0 .. 255 : [9]] ==> invLayerOkG toR R l a
+  where
+    cellOk i = addOkG toR R (a @ j) (a @ jl) /\ subOkG toR R (a @ j) (a @ jl)
+               /\ mulMontOkG toR R (- (zetasC @ m)) (R.zetaN m) (a @ j - a @ jl)
+      where (j, jl, m) = invCell l i
+
+// The last loop multiplies by f = 41978 = 2^64 / 256 mod q.
+fScale : Z q
+fScale = 41978 * montInv
+
+invScaleOkG : {r} (Eq r) => ([32] -> r) -> Ops r -> r -> Poly -> Bit
+invScaleOkG toR R fs a =
+  map toR (invScale a) == map (\x -> R.mul fs x) (map toR a) /\ within `Q (invScale a)
+
+invScaleFromG : {r} (Eq r) => ([32] -> r) -> Ops r -> r -> Poly -> Bit
+invScaleFromG toR R fs a = all (mulMontOkG toR R 41978 fs) a ==> invScaleOkG toR R fs a
+
+/* ---------- all passes ---------- */
+
+nttModelOkG : {r} (Eq r) => ([32] -> r) -> Ops r -> Poly -> Bit
+nttModelOkG toR R a = within `Q a ==>
+  (map toR (nttModel a) == specNttLayersG R (map toR a) /\ within (9 * `Q) (nttModel a))
+
+nttModelFromG : {r} (Eq r) => ([32] -> r) -> Ops r -> Poly -> Bit
+nttModelFromG toR R a = and [ nttLayerOkG toR R l (pre @ l) | l <- [0 .. 7] ] ==> nttModelOkG toR R a
+  where pre = scanl (\x l -> nttLayer l x) a [0 .. 7]
+
+invModelOkG : {r} (Eq r) => ([32] -> r) -> Ops r -> r -> Poly -> Bit
+invModelOkG toR R fs a = within `Q a ==>
+  (map toR (invModel a) == map (\x -> R.mul fs x) (specInvLayersG R (map toR a))
+   /\ within `Q (invModel a))
+
+invModelFromG : {r} (Eq r) => ([32] -> r) -> Ops r -> r -> Poly -> Bit
+invModelFromG toR R fs a =
+  (and [ invLayerOkG toR R l (pre @ l) | l <- [0 .. 7] ] /\ invScaleOkG toR R fs (pre @ 8))
+  ==> invModelOkG toR R fs a
+  where pre = scanl (\x l -> invLayer l x) a [0 .. 7]
+
+/* ---------- the Integer instance used by the glue proofs ---------- */
+
+toI : [32] -> Integer
+toI x = toSignedInteger x
+
+addI : Integer -> Integer -> Integer
+addI x y = x + y
+subI : Integer -> Integer -> Integer
+subI x y = x - y
+mulI : Integer -> Integer -> Integer
+mulI x y = x * y
+zetaI : [8] -> Integer
+zetaI m = toInteger m
+zetaNI : [8] -> Integer
+zetaNI m = toInteger m
+fsI : Integer
+fsI = 41978
+
+ringI : Ops Integer
+ringI = { add = addI, sub = subI, mul = mulI, zeta = zetaI, zetaN = zetaNI }
+
+/* ---------- the FIPS 204 statements ---------- */
+
+specNTT : [256](Z q) -> [256](Z q)
+specNTT = Spec::NTT
+
+specNTTInv : [256](Z q) -> [256](Z q)
+specNTTInv = Spec::NTTInv
+
+// ntt: for |a[i]| < q, the output is NTT(a) with |out[i]| < 9q.
+nttOk : Poly -> Bit
+nttOk a = within `Q a ==>
+  (toSpec (nttModel a) == specNTT (toSpec a) /\ within (9 * `Q) (nttModel a))
+
+// invntt_tomont: for |a[i]| < q, the output is 2^32 * NTT^-1(a), |out[i]| < q.
+invOk : Poly -> Bit
+invOk a = within `Q a ==>
+  (toSpec (invModel a) == map (\x -> mont32 * x) (specNTTInv (toSpec a))
+   /\ within `Q (invModel a))
+
+// Cryptol :prove (spec.sh): the passes equal the spec's sums. SAW 1.6
+// cannot evaluate `recip`, which NTTInv uses.
+specNttOk : [256](Z q) -> Bit
+specNttOk v = specNtt v == specNTT v
+
+// fScale = 2^32 * 256^-1, so the passes then fScale give 2^32 * NTTInv.
+specInvOk : [256](Z q) -> Bit
+specInvOk v = map (\x -> fScale * x) (specInvLayersG ringZ v) == map (\x -> mont32 * x) (specNTTInv v)
+
+// glue: from the model statements and the spec equalities to nttOk / invOk,
+// over any carrier; `spec` stands for specNTT, `km` for mont32.
+nttFromG : {r} (Eq r) => ([32] -> r) -> Ops r -> ([256]r -> [256]r) -> Poly -> Bit
+nttFromG toR R spec a =
+  (nttModelOkG toR R a /\ specNttLayersG R (map toR a) == spec (map toR a)) ==>
+    (within `Q a ==> (map toR (nttModel a) == spec (map toR a) /\ within (9 * `Q) (nttModel a)))
+
+invFromG : {r} (Eq r) => ([32] -> r) -> Ops r -> r -> r -> ([256]r -> [256]r) -> Poly -> Bit
+invFromG toR R fs km spec a =
+  (invModelOkG toR R fs a
+   /\ map (\x -> R.mul fs x) (specInvLayersG R (map toR a)) == map (\x -> R.mul km x) (spec (map toR a)))
+  ==> (within `Q a ==> (map toR (invModel a) == map (\x -> R.mul km x) (spec (map toR a))
+                       /\ within `Q (invModel a)))
+
+specI : [256]Integer -> [256]Integer
+specI v = v
+
+kmI : Integer
+kmI = 2^^32
+
+/* ---------- reduce32, caddq, freeze ---------- */
+
+// cross. reduce32: for a <= 2^31 - 2^22 - 1, r = a mod q and
+// -6283009 <= r <= 6283008. (reduce.c says -6283008; a = -2^31 + 2^22
+// gives -6283009.)
+reduce32Ok : [32] -> Bit
+reduce32Ok a = a <=$ (2^^31 - 2^^22 - 1) ==>
+  (toZ (reduce32 a) == toZ a /\ (-6283009) <=$ reduce32 a /\ reduce32 a <=$ 6283008)
+
+// cross. caddq keeps the residue; for -q < a < q the result is in [0, q).
+caddqOk : [32] -> Bit
+caddqOk a = toZ (caddq a) == toZ a /\ (inB `Q a ==> (0 <=$ caddq a /\ caddq a <$ `Q))
+
+// cross. freeze gives the standard representative a mod+ q.
+freezeOk : [32] -> Bit
+freezeOk a = a <=$ (2^^31 - 2^^22 - 1) ==> toSignedInteger (freeze a) == toSignedInteger a % `Q
+
+

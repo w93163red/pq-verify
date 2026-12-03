@@ -1,0 +1,85 @@
+/*
+ * Spec-side wrappers for the byte codecs, in OpenSSL's representation:
+ * a scalar is [256][16]; a d-bit coefficient sits in the low d bits.
+ *
+ * ByteEncode12 / ByteDecode12 convert through Z q. Solvers cannot relate a
+ * 16-bit value to its Z q image even for one coefficient, so a1_codec.saw names
+ * each conversion (toBitVec12, toZq12, fromZ16), leaves it uninterpreted,
+ * and supplies the per-coefficient facts encOK / decOK, which run.sh checks
+ * with `:exhaust`.
+ */
+module Codec where
+
+import Hom
+import Layers
+import SpecPrivate as Spec
+
+fitsBits : {d} (fin d, d <= 16) => [256][16] -> Bit
+fitsBits s = all (\x -> x < 2 ^^ `d) s
+
+encodeD : {d} (1 <= d, d < 12) => [256][16] -> [32 * d][8]
+encodeD s = Spec::ByteEncode`{d} (map drop s)
+
+decodeD : {d} (1 <= d, d < 12) => [32 * d][8] -> [256][16]
+decodeD b = map zext (Spec::ByteDecode`{d} b)
+
+encode12 : [256][16] -> [384][8]
+encode12 s = Spec::ByteEncode12 (toSpec s)
+
+decode12 : [384][8] -> [256][16]
+decode12 b = fromSpec (Spec::ByteDecode12 b)
+
+// ByteEncode12 after its toBitVec step (spec lines 465-468).
+shuffle12 : [256][12] -> [384][8]
+shuffle12 F' = B
+  where
+    as = [[ a >> j | j <- [0..11]] | a <- F' ]
+    b = join [ [ a ! 0 | a <- ajs] | ajs <- as]
+    B = Spec::BitsToBytes b
+
+// ByteEncode12's local toBitVec (spec lines 461-462).
+toBitVec12 : Z q -> [12]
+toBitVec12 f = fromInteger (fromZ f)
+
+// ByteDecode12 before its toZq step (spec lines 574-578): the raw 12-bit fields.
+fields12 : [384][8] -> [256][12]
+fields12 B = F
+  where
+    b = Spec::BytesToBits B
+    F = [ sum [ (zext`{12} [bidj]) << j
+            | bidj <- bid
+            | j <- [0..11]]
+        | bid <- split`{256} b]
+
+// ByteDecode12's local toZq (spec line 582).
+toZq12 : [12] -> Z q
+toZq12 f = fromInteger (toInteger f)
+
+// fromSpec's per-coefficient map.
+fromZ16 : Z q -> [16]
+fromZ16 z = fromInteger (fromZ z)
+
+encode12bv : [256][16] -> [384][8]
+encode12bv s = shuffle12 (map drop s)
+
+decode12bv : [384][8] -> [256][16]
+decode12bv b = map zext (fields12 b)
+
+// FIPS 203 section 7.2 modulus check: every 12-bit field is below q.
+decode12Valid : [384][8] -> Bit
+decode12Valid b = all (\f -> f < 3329) (fields12 b)
+
+encOK : [16] -> Bit
+encOK x = x < 3329 ==> toBitVec12 (fromInteger (toI x)) == drop x
+
+decOK : [12] -> Bit
+decOK f = f < 3329 ==> fromZ16 (toZq12 f) == zext f
+
+encHyps : [256][16] -> Bit
+encHyps s = all encOK s
+
+decHyps : [384][8] -> Bit
+decHyps b = all decOK (fields12 b)
+
+property encOKx (x : [12]) = encOK (zext x)
+property decOKx (f : [12]) = decOK f

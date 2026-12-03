@@ -1,0 +1,44 @@
+// OpenSSL ML-KEM-1024 sampling layer (crypto/ml_kem/ml_kem.c), each proof
+// reused as an override above it. With K = 4 and the trusted EVP overrides
+// of a1_sample_evp.saw:
+//   prf(out, 128, in)                   == prf2 in            (PRF_2, eq. 4.3)
+//   cbd_2(out, in)                      == cbdMirror (prf2 in)
+//   gencbd_vector(out, &c, seed)        == [noise seed (c + i) | i <- 0..3], c += 4
+//   sample_scalar(out, ctx)             == entry r0 B, for streams whose
+//       first K blocks fill the entry (precondition `entryFills B`):
+//       ASSUMED, see a1_sample_scalar.saw (checked on concrete streams)
+//   matrix_expand(ctx, key)             == key->m[4i + j] = entry (rho # [i, j]),
+//       for every rho whose 16 entries are filled (proved from the
+//       sample_scalar contract; run.sh checks that it fails without
+//       the precondition)
+// a1_sample_check.sh links cbdMirror to SamplePolyCBD (Algorithm 8) and the
+// sample_scalar loop to Algorithm 7 and the cryptol-specs SampleNTT.
+
+import "a1_Sample.cry";
+m <- llvm_load_module "build/ml_kem.bc";
+include "a1_sample_evp.saw";
+include "a1_sample_specs.saw";
+
+// The solver lines are separate so mutants.sh can switch them.
+let prf_solver fns = w4_unint_z3 fns;
+let cbd_solver fns = w4_unint_bitwuzla fns;
+let noise_solver fns = w4_unint_z3 fns;
+let sample_solver fns = w4_unint_bitwuzla fns;
+let expand_solver fns = w4_unint_z3 fns;
+
+print "step: prf";
+prf_ov <- llvm_verify m "prf" evp_ovs false prf_spec (prf_solver ["prf2"]);
+
+print "step: cbd_2";
+cbd_ov <- llvm_verify m "cbd_2" (concat [prf_ov] cleanse_ovs) false cbd_spec (cbd_solver ["prf2"]);
+
+print "step: gencbd_vector";
+gencbd_ov <- llvm_verify m "gencbd_vector" (concat [cbd_ov] cleanse_ovs) false gencbd_spec
+    (noise_solver ["cbdMirror", "prf2"]);
+
+include "a1_sample_scalar.saw";
+
+print "step: matrix_expand";
+expand_ov <- llvm_verify m "matrix_expand" (concat evp_ovs [sample_ov]) false expand_spec
+    (expand_solver ["entry", "entryFills", "blocksUsed", "xofBlocks"]);
+print "a1_sample.saw done";

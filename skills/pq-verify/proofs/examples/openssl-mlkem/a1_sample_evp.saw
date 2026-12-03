@@ -1,0 +1,176 @@
+// Types, the ML_KEM_KEY layout and the TRUSTED overrides for OpenSSL's EVP digest API and
+// OPENSSL_cleanse. Nothing here is proved.
+//
+// The C passes EVP_MD_CTX and EVP_MD only as pointers to EVP calls, so the
+// overrides keep ghost state in them (a1_Sample.cry: Ctx). An EVP_MD is a
+// one-byte tag (algShake128 .. algSha3_512). The trusted calls are:
+//   EVP_DigestInit_ex(ctx, md, NULL)      ctx := (tag of md, phase 0)
+//   EVP_DigestUpdate(ctx, in, len)        one call per hash, at phase 0:
+//       SHAKE128, 34 bytes  -> keeps B (matrix seed rho || i || j)
+//       SHAKE256, 33 bytes  -> keeps the PRF input s || b
+//       SHA3-256, 1568 bytes -> keeps H(in)     (FIPS 203 eq. 4.4)
+//       SHA3-512, 33 bytes  -> keeps G(in)      (FIPS 203 eq. 4.5)
+//   EVP_DigestSqueeze(ctx, out, 168)      SHAKE128 block k of XOF(B), k < K
+//   EVP_DigestFinalXOF(ctx, out, 128)     SHAKE256: PRF_2 (eqs. 4.2, 4.3)
+//   EVP_DigestFinal_ex(ctx, out, &sz)     SHA3-256 (32) / SHA3-512 (64)
+//   EVP_MD_CTX_get0_md(ctx), EVP_MD_xof(md): the tag, and whether it is a XOF
+//   OPENSSL_cleanse(p, n)                 p := zeros
+// Every call returns success. A call in any other state or with any other
+// length matches no override, so the proof fails there.
+
+// Needs a module m (llvm_load_module) and a1_Sample.cry imported.
+
+
+let i8 = llvm_int 8;
+let i16 = llvm_int 16;
+let i32 = llvm_int 32;
+let i64 = llvm_int 64;
+let bytes n = llvm_array n i8;
+let ptr_t = llvm_pointer i8;
+let scalar_t = llvm_alias "struct.ossl_ml_kem_scalar_st";
+let scalar_val v = llvm_struct_value [llvm_term v];
+let ctx_t = bytes 67;
+
+let ret1 = llvm_return (llvm_term {{ 1 : [32] }});
+
+// --- trusted EVP digest API (ghost state in the context bytes)
+init_ov <- llvm_unsafe_assume_spec m "EVP_DigestInit_ex" (do {
+    ctx <- llvm_alloc ctx_t;
+    md <- llvm_alloc_readonly i8;
+    tag <- llvm_fresh_var "tag" i8;
+    llvm_points_to md (llvm_term tag);
+    llvm_execute_func [ctx, md, llvm_null];
+    llvm_points_to ctx (llvm_term {{ ctxMk tag 0 0 zero }});
+    ret1;
+});
+
+let ctx_in alg phase = do {
+    ctx <- llvm_alloc ctx_t;
+    st <- llvm_fresh_var "st" ctx_t;
+    llvm_points_to ctx (llvm_term st);
+    llvm_precond {{ st @ 0 == alg /\ st @ 1 == phase }};
+    return (ctx, st);
+};
+
+let update_spec alg n keep = do {
+    (ctx, st) <- ctx_in alg {{ 0 : [8] }};
+    b <- llvm_fresh_var "in" (bytes n);
+    bp <- llvm_alloc_readonly (bytes n);
+    llvm_points_to bp (llvm_term b);
+    llvm_execute_func [ctx, bp, llvm_term {{ `n : [64] }}];
+    llvm_points_to ctx (llvm_term {{ ctxMk alg 1 0 (keep b) }});
+    ret1;
+};
+update128_ov <- llvm_unsafe_assume_spec m "EVP_DigestUpdate"
+    (update_spec {{ algShake128 }} 34 {{ \(b : [34][8]) -> b # zero }});
+update256_ov <- llvm_unsafe_assume_spec m "EVP_DigestUpdate"
+    (update_spec {{ algShake256 }} 33 {{ \(b : [33][8]) -> b # zero }});
+updateH_ov <- llvm_unsafe_assume_spec m "EVP_DigestUpdate"
+    (update_spec {{ algSha3_256 }} 1568 {{ \(b : [1568][8]) -> hashH b # zero }});
+updateG_ov <- llvm_unsafe_assume_spec m "EVP_DigestUpdate"
+    (update_spec {{ algSha3_512 }} 33 {{ \(b : [33][8]) -> hashG b }});
+
+squeeze_ov <- llvm_unsafe_assume_spec m "EVP_DigestSqueeze" (do {
+    ctx <- llvm_alloc ctx_t;
+    st <- llvm_fresh_var "st" ctx_t;
+    llvm_points_to ctx (llvm_term st);
+    llvm_precond {{ st @ 0 == algShake128 /\ (st @ 1 == 1 \/ st @ 1 == 2) /\ st @ 2 < `K }};
+    out <- llvm_alloc (bytes 168);
+    llvm_execute_func [ctx, out, llvm_term {{ 168 : [64] }}];
+    llvm_points_to out (llvm_term {{ xofBlocks (take (ctxData st)) @ (st @ 2) }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake128 2 (st @ 2 + 1) (ctxData st) }});
+    ret1;
+});
+
+final_xof_ov <- llvm_unsafe_assume_spec m "EVP_DigestFinalXOF" (do {
+    (ctx, st) <- ctx_in {{ algShake256 }} {{ 1 : [8] }};
+    out <- llvm_alloc (bytes 128);
+    llvm_execute_func [ctx, out, llvm_term {{ 128 : [64] }}];
+    llvm_points_to out (llvm_term {{ prf2 (take (ctxData st)) }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake256 2 0 (ctxData st) }});
+    ret1;
+});
+
+let final_spec alg n = do {
+    (ctx, st) <- ctx_in alg {{ 1 : [8] }};
+    out <- llvm_alloc (bytes n);
+    szp <- llvm_alloc i32;
+    llvm_execute_func [ctx, out, szp];
+    llvm_points_to out (llvm_term {{ take`{n} (ctxData st) }});
+    llvm_points_to szp (llvm_term {{ `n : [32] }});
+    llvm_points_to ctx (llvm_term {{ ctxMk alg 2 0 (ctxData st) }});
+    ret1;
+};
+finalH_ov <- llvm_unsafe_assume_spec m "EVP_DigestFinal_ex" (final_spec {{ algSha3_256 }} 32);
+finalG_ov <- llvm_unsafe_assume_spec m "EVP_DigestFinal_ex" (final_spec {{ algSha3_512 }} 64);
+
+get0_md_ov <- llvm_unsafe_assume_spec m "EVP_MD_CTX_get0_md" (do {
+    ctx <- llvm_alloc_readonly ctx_t;
+    st <- llvm_fresh_var "st" ctx_t;
+    llvm_points_to ctx (llvm_term st);
+    llvm_execute_func [ctx];
+    md <- llvm_alloc_readonly i8;
+    llvm_points_to md (llvm_term {{ st @ 0 }});
+    llvm_return md;
+});
+
+md_xof_ov <- llvm_unsafe_assume_spec m "EVP_MD_xof" (do {
+    md <- llvm_alloc_readonly i8;
+    tag <- llvm_fresh_var "tag" i8;
+    llvm_points_to md (llvm_term tag);
+    llvm_execute_func [md];
+    llvm_return (llvm_term {{ if tag == algShake128 \/ tag == algShake256 then 1 else 0 : [32] }});
+});
+
+let cleanse n = llvm_unsafe_assume_spec m "OPENSSL_cleanse" (do {
+    p <- llvm_alloc (bytes n);
+    llvm_execute_func [p, llvm_term {{ `n : [64] }}];
+    llvm_points_to p (llvm_term {{ zero : [n][8] }});
+});
+cleanse33_ov <- cleanse 33;
+cleanse64_ov <- cleanse 64;
+cleanse128_ov <- cleanse 128;
+cleanse512_ov <- cleanse 512;
+
+let evp_ovs = [init_ov, update128_ov, update256_ov, updateH_ov, updateG_ov, squeeze_ov,
+               final_xof_ov, finalH_ov, finalG_ov, get0_md_ov, md_xof_ov];
+let cleanse_ovs = [cleanse33_ov, cleanse64_ov, cleanse128_ov, cleanse512_ov];
+
+// A context after Init + Update with the 34-byte seed B (what
+// sample_scalar's caller leaves). Returns the context, its contents st and
+// B = take (ctxData st).
+let ctx_absorbed128 = do {
+    ctx <- llvm_alloc ctx_t;
+    st <- llvm_fresh_var "st" ctx_t;
+    llvm_points_to ctx (llvm_term st);
+    llvm_precond {{ st @ 0 == algShake128 /\ st @ 1 == 1 /\ st @ 2 == 0 }};
+    return (ctx, st, {{ take`{34} (ctxData st) }});
+};
+
+// --- ML_KEM_KEY (include/crypto/ml_kem.h), x86-64 layout: 24 pointer-sized
+// slots. Slot 0 vinfo, 2..5 the four EVP_MDs, 6 rho, 7 pkhash, 8 t, 9 m,
+// 10 s, 11 z, 12 d. The other slots (libctx, prov_flags, rho_pkhash,
+// seedbuf, encoded_dk) are never read by the functions proved here.
+let key_t = llvm_array 24 ptr_t;
+let vinfo1024 = llvm_elem (llvm_global "vinfo_map") 2;
+let md_tag tag = do {
+    p <- llvm_alloc_readonly i8;
+    llvm_points_to p (llvm_term tag);
+    return p;
+};
+// The key with its vinfo and digests; slots lists (slot, pointer) for the
+// data pointers each spec needs. writable: genkey stores key->d.
+let key_with writable slots = do {
+    key <- if writable then llvm_alloc key_t else llvm_alloc_readonly key_t;
+    llvm_points_to (llvm_elem key 0) vinfo1024;
+    p128 <- md_tag {{ algShake128 }};
+    p256 <- md_tag {{ algShake256 }};
+    pH <- md_tag {{ algSha3_256 }};
+    pG <- md_tag {{ algSha3_512 }};
+    llvm_points_to (llvm_elem key 2) p128;
+    llvm_points_to (llvm_elem key 3) p256;
+    llvm_points_to (llvm_elem key 4) pH;
+    llvm_points_to (llvm_elem key 5) pG;
+    for slots (\(i, p) -> llvm_points_to (llvm_elem key i) p);
+    return key;
+};

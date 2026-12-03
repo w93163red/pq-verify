@@ -1,0 +1,68 @@
+// poly.c decoders (ML-DSA-87): C == field layout (llvm_verify, every input),
+// and layout == FIPS 204 SimpleBitUnpack / BitUnpack, as Integers, on every
+// input. Tactics: z3 (BytesToBits), yices (BitsToInteger), cvc5 (bin/cvc5) for
+// the Integer value of one field, yices glue with the spec conversions
+// uninterpreted.
+
+enable_experimental;
+import "Packing.cry";
+import "a27_unpack.cry";
+import Spec87 as Spec;
+
+m <- llvm_load_module "build/poly.bc";
+let fn name = str_concat "pqcrystals_dilithium5_ref_" name;
+let step name tac t = do { print (str_concat "== " name); time (prove_print tac t); };
+let idx = eval_list {{ [0 .. 255] : [256][8] }};
+let glue = w4_unint_yices ["BytesToBits", "BitsToInteger", "sint32", "uintN"];
+
+let unpack_c name bytes mirror = do {
+    print (str_concat "== " name);
+    time (llvm_verify m (fn name) [] false (do {
+        v <- llvm_fresh_var "a" (llvm_array bytes (llvm_int 8));
+        pa <- llvm_alloc_readonly (llvm_array bytes (llvm_int 8));
+        llvm_points_to pa (llvm_term v);
+        r <- llvm_alloc (llvm_alias "struct.poly");
+        llvm_execute_func [r, pa];
+        llvm_points_to r (llvm_struct_value [llvm_term {{ mirror v }}]);
+    }) z3);
+};
+
+polyt1_unpack_ov <- unpack_c "polyt1_unpack" 320 {{ simpleUnMirror`{10} }};
+polyeta_unpack_ov <- unpack_c "polyeta_unpack" 96 {{ bitUnMirror`{3} 2 }};
+polyt0_unpack_ov <- unpack_c "polyt0_unpack" 416 {{ bitUnMirror`{13} 4096 }};
+polyz_unpack_ov <- unpack_c "polyz_unpack" 640 {{ bitUnMirror`{20} (2^^19) }};
+
+step "unpack ranges" (w4_unint_z3 []) {{ \v1 v2 v3 v4 -> t1UnRange v1 /\ etaUnRange v2 /\ t0UnRange v3 /\ zUnRange v4 }};
+step "eta witness" w4 {{ etaWitnessOk }};
+
+ubytes10 <- step "unbytes 10" z3 {{ \v -> bytesBitsOk`{320} v }};
+ubytes3 <- step "unbytes 3" z3 {{ \v -> bytesBitsOk`{96} v }};
+ubytes13 <- step "unbytes 13" z3 {{ \v -> bytesBitsOk`{416} v }};
+ubytes20 <- step "unbytes 20" z3 {{ \v -> bytesBitsOk`{640} v }};
+uint10 <- step "unbits 10" w4 {{ \y -> bitsIntOk`{10} y }};
+uint3 <- step "unbits 3" w4 {{ \y -> bitsIntOk`{3} y }};
+uint13 <- step "unbits 13" w4 {{ \y -> bitsIntOk`{13} y }};
+uint20 <- step "unbits 20" w4 {{ \y -> bitsIntOk`{20} y }};
+ulow10 <- step "unlow 10" cvc5 {{ \f -> lowUnOk`{10} f }};
+udiff3 <- step "undiff 3" cvc5 {{ \f -> diffUnOk`{3} 2 f }};
+udiff13 <- step "undiff 13" cvc5 {{ \f -> diffUnOk`{13} 4096 f }};
+udiff20 <- step "undiff 20" cvc5 {{ \f -> diffUnOk`{20} (2^^19) f }};
+
+// One glue per decoder: for each field i, the chunk the spec reads and the
+// field the C stores are tied by the per-width lemmas.
+let unpack_spec name ch ubytes uint ucross stmt = step name (do {
+    v <- goal_intro "v";
+    goal_insert_and_specialize ubytes [v];
+    for idx (\i -> do {
+        let chunk = {{ (ch v) @ i }};
+        goal_insert_and_specialize uint [chunk];
+        goal_insert_and_specialize ucross [{{ reverse chunk }}];
+    });
+    glue;
+}) stmt;
+
+unpack_spec "polyt1_unpack spec" {{ chunks`{10} }} ubytes10 uint10 ulow10 {{ \v -> t1UnOk v }};
+unpack_spec "polyeta_unpack spec" {{ chunks`{3} }} ubytes3 uint3 udiff3 {{ \v -> etaUnOk v }};
+unpack_spec "polyt0_unpack spec" {{ chunks`{13} }} ubytes13 uint13 udiff13 {{ \v -> t0UnOk v }};
+unpack_spec "polyz_unpack spec" {{ chunks`{20} }} ubytes20 uint20 udiff20 {{ \v -> zUnOk v }};
+print "unpack.saw: all decoders proved";

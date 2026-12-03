@@ -1,0 +1,36 @@
+// Negative control for the block bounds K128 = 6 / K256 = 2 (run.sh
+// requires it to FAIL at a squeeze). poly_uniform / poly_uniform_eta with
+// c1 = 250 but without the fill precondition: the second rej_* call may
+// return fewer than 6 coefficients, the C then squeezes block 7 / 3, no
+// squeeze override applies, and the proof must fail there. The driver binds
+// neg_uni (true: poly_uniform, false: poly_uniform_eta).
+enable_experimental;
+include "a27_sample_setup.saw";
+s128 <- llvm_verify m (fn "dilithium_shake128_stream_init") [sh128_init, sh128_abs32, sh128_abs2, sh128_fin] false s128_spec z3;
+s256 <- llvm_verify m (fn "dilithium_shake256_stream_init") [sh256_init, sh256_abs64, sh256_abs2, sh256_fin66] false s256_spec z3;
+let neg_uni_run = do {
+    f <- rej_first "rej_uniform" 840 {{ uniCount840 }} {{ uniOut840 }} 250;
+    s <- rej_second_any "rej_uniform" 168 {{ uniCount168 }} {{ uniOut168 }} 250;
+    print "== uni without fills";
+    llvm_verify m (fn "poly_uniform") [s128, sh128_sq0, sh128_sq5, f, s] false (do {
+        a <- llvm_alloc poly_t;
+        (seed, sp) <- fresh_ro "seed" 32;
+        nonce <- llvm_fresh_var "nonce" i16;
+        llvm_precond {{ uniC1 (xof128 (seed # le16 nonce)) == 250 }};
+        llvm_execute_func [a, sp, llvm_term nonce];
+    }) (w4_unint_yices ["xof128", "uniCount840", "uniOut840", "uniCount168", "uniOut168"]);
+};
+let neg_eta_run = do {
+    f <- rej_first "rej_eta" 136 {{ etaCount136 }} {{ etaOut136 }} 250;
+    s <- rej_second_any "rej_eta" 136 {{ etaCount136 }} {{ etaOut136 }} 250;
+    print "== eta without fills";
+    llvm_verify m (fn "poly_uniform_eta") [s256, sh256_sq0, sh256_sq1, f, s] false (do {
+        a <- llvm_alloc poly_t;
+        (seed, sp) <- fresh_ro "seed" 64;
+        nonce <- llvm_fresh_var "nonce" i16;
+        llvm_precond {{ etaC1 (etaBlocks (seed # le16 nonce)) == 250 }};
+        llvm_execute_func [a, sp, llvm_term nonce];
+    }) (w4_unint_yices ["xof256", "etaCount136", "etaOut136"]);
+};
+if neg_uni then neg_uni_run else neg_eta_run;
+print "UNBOUNDED PROOF PASSED";

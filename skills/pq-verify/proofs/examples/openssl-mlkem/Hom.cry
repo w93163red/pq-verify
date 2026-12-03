@@ -1,0 +1,68 @@
+/*
+ * The bridge from OpenSSL's 16/32-bit arithmetic to arithmetic mod q on
+ * Integer. Kept apart from Layers.cry because run.sh caches the slow
+ * `:exhaust` pass against the hash of this file and Mirror.cry.
+ */
+module Hom where
+
+import Mirror
+
+// toI and toI32 map input-dependent values and are left uninterpreted in
+// layer proofs. constI maps literals and stays interpreted.
+toI : [16] -> Integer
+toI x = toInteger x
+
+toI32 : [32] -> Integer
+toI32 x = toInteger x
+
+constI : {n} (fin n) => [n] -> Integer
+constI x = toInteger x
+
+// Arithmetic mod q on Integer, named so layer proofs can leave it
+// uninterpreted.
+addI : Integer -> Integer -> Integer
+addI x y = (x + y) % 3329
+
+subI : Integer -> Integer -> Integer
+subI x y = (x - y) % 3329
+
+mulI : Integer -> Integer -> Integer
+mulI x y = (x * y) % 3329
+
+modI : Integer -> Integer
+modI x = x % 3329
+
+/*
+ * The only facts that cross from bitvectors into Integer. Each says one C
+ * arithmetic step, on reduced inputs, gives a reduced result whose value is
+ * the matching operation mod q. Solvers time out on bitvector-to-integer reasoning
+ * even for one of these, so run.sh checks them with Cryptol's `:exhaust`.
+ */
+addOK : [16] -> [16] -> Bit
+addOK x y = (x < 3329 /\ y < 3329) ==> (r < 3329 /\ toI r == addI (toI y) (toI x))
+  where r = reduce_once (x + y)
+
+subOK : [16] -> [16] -> Bit
+subOK x y = (x < 3329 /\ y < 3329) ==> (r < 3329 /\ toI r == subI (toI x) (toI y))
+  where r = reduce_once (x - y + kPrime)
+
+mulcOK : [16] -> [32] -> Bit
+mulcOK x c = (x < 3329 /\ c < 3329) ==> (r < 3329 /\ toI r == mulI (constI c) (toI x))
+  where r = reduce (zext x * c)
+
+wideOK : [32] -> [32] -> Bit
+wideOK c d = (c < 3329 /\ d < 6658) ==> (r < 3329 /\ toI r == mulI (constI c) (modI (toI32 d)))
+  where r = reduce (c * d)
+
+diffOK : [16] -> [16] -> Bit
+diffOK a b = (a < 3329 /\ b < 3329) ==> (d < 6658 /\ modI (toI32 d) == subI (toI a) (toI b))
+  where d = zext a - zext b + kPrime : [32]
+
+// Forms for `:exhaust`. Each covers every input on which the lemma's
+// antecedent holds (all values below 3329, or 6658 for d); every other input
+// makes the antecedent false. The domains add up to 117,440,512 cases.
+property addOKx  (x : [12]) (y : [12]) = addOK (zext x) (zext y)
+property subOKx  (x : [12]) (y : [12]) = subOK (zext x) (zext y)
+property mulcOKx (x : [12]) (c : [12]) = mulcOK (zext x) (zext c)
+property wideOKx (c : [12]) (d : [13]) = wideOK (zext c) (zext d)
+property diffOKx (a : [12]) (b : [12]) = diffOK (zext a) (zext b)

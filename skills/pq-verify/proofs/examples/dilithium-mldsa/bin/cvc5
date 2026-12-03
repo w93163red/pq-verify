@@ -1,0 +1,4 @@
+#!/bin/sh
+# cvc5 with --solve-bv-as-int=sum, for SAW's and Cryptol's SBV backend (the
+# `cvc5` tactic / prover). The real binary comes from $CVC5_REAL.
+exec "$CVC5_REAL" --solve-bv-as-int=sum "$@"

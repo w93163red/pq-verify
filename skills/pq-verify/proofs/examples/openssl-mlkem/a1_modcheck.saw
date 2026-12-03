@@ -1,0 +1,39 @@
+// decode12Valid b == (ByteEncode12 (ByteDecode12 b) == b) for all b. The
+// spec functions are split into bit shuffles and per-field Z q maps, the two
+// maps are fused into rt12, and bitwuzla closes the goal with rt12
+// uninterpreted under the per-field fact rtBv. run.sh also runs a copy with
+// the bound changed to 3330, which must fail.
+enable_experimental;
+import "Codec.cry";
+import "ModCheck.cry";
+import "SpecPrivate.cry" as Spec;
+
+rt_ok <- prove_print (admit "rtBv: checked by run.sh (Cryptol :exhaust, 4096 cases)")
+    {{ \f -> rtBv f == True }};
+rt_hyps <- prove_print (do { goal_eval_unint ["rtBv"]; simplify (addsimp rt_ok empty_ss); w4_unint_z3 ["rtBv"]; })
+    {{ \b -> rtBvHyps b }};
+let by_definition name = do { unfolding [name]; beta_reduce_goal; simplify (cryptol_ss ()); w4; };
+tb <- prove_print (by_definition "toBitVec12")
+    {{ \(f : Z 3329) -> (fromInteger (fromZ f) : [12]) == toBitVec12 f }};
+tz <- prove_print (by_definition "toZq12")
+    {{ \(f : [12]) -> (fromInteger (toInteger f) : Z 3329) == toZq12 f }};
+print "step: ByteDecode12 = map toZq12 . fields12";
+decS <- prove_print (do { unfolding ["ByteDecode12"]; simplify (addsimp tz empty_ss); w4_unint_z3 ["toZq12"]; })
+    {{ \b -> Spec::ByteDecode12 b == map toZq12 (fields12 b) }};
+print "step: ByteEncode12 = shuffle12 . map toBitVec12";
+encS <- prove_print (do { unfolding ["ByteEncode12"]; simplify (addsimp tb empty_ss); w4_unint_z3 ["toBitVec12"]; })
+    {{ \s -> Spec::ByteEncode12 s == shuffle12 (map toBitVec12 s) }};
+print "step: map fusion";
+fuse <- prove_print (do { unfolding ["rt12"]; w4_unint_z3 ["toBitVec12", "toZq12"]; })
+    {{ \(F : [256][12]) -> map toBitVec12 (map toZq12 F) == map rt12 F }};
+print "step: decode12Valid == FIPS 203 modulus check ByteEncode12(ByteDecode12 b) == b";
+prove_print (do {
+    unfolding ["fipsCheck"];
+    simplify (addsimps [decS, encS] empty_ss);
+    simplify (addsimp fuse empty_ss);
+    b <- goal_intro "b";
+    goal_insert_and_specialize rt_hyps [b];
+    unfolding ["rtBvHyps", "rtBv"];
+    w4_unint_bitwuzla ["rt12"];
+}) {{ \b -> decode12Valid b == fipsCheck b }};
+print "modcheck proved";

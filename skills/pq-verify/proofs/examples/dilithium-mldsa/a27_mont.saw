@@ -1,0 +1,88 @@
+// montgomery_reduce in Z q, and mont (c * y) for a table constant c.
+// Included by mulmont_*.saw. The proof tactics:
+//   bitwuzla   bitvector-only facts;
+//   cvc5       facts that cross from bitvectors to Z q, one C operation each
+//              (run.sh puts bin/cvc5, which adds --solve-bv-as-int=sum, on PATH);
+//   z3         glue, with mont, toZ and toZ64 uninterpreted;
+//   yices      negChain, Z q only (z3 is slow on Z q in SAW 1.6).
+
+enable_experimental;
+import "Layered.cry";
+import "Model.cry";
+import "Lemmas.cry";
+
+let unint = ["mont", "toZ", "toZ64"];
+let step name tac t = do { print (str_concat "== " name); time (prove_print tac t); };
+
+mont_exact <- step "mont exact" (w4_unint_bitwuzla []) {{ \a -> montExact a }};
+cross_sub64 <- step "cross sub64" cvc5 {{ \u v -> crossSub64 u v }};
+cross_mulq <- step "cross mulq" cvc5 {{ \t -> crossMulQ t }};
+cross_shl <- step "cross shl" cvc5 {{ \r -> crossShlInv r }};
+mulq_bound <- step "mulq bound" (w4_unint_bitwuzla []) {{ \(t : [32]) -> inB64 (2^^62) (sext t * `Q) }};
+cross_neg64 <- step "cross neg64" cvc5 {{ \u -> crossNeg64 u }};
+
+mont_ok <- step "montgomery_reduce" (do {
+    a <- goal_intro "a";
+    let t = {{ drop`{32} a * QINV : [32] }};
+    goal_insert_and_specialize mont_exact [a];
+    goal_insert_and_specialize cross_sub64 [a, {{ sext t * `Q : [64] }}];
+    goal_insert_and_specialize cross_mulq [t];
+    goal_insert_and_specialize cross_shl [{{ mont a }}];
+    goal_insert_and_specialize mulq_bound [t];
+    w4_unint_z3 unint;
+}) {{ \a -> montOkInv a }};
+
+// mulMontOk c s y for every y: toZ (mont (c * y)) == s * toZ y, |.| < q.
+// c and s must be literals (gen_mulmont.py writes them out).
+let mulmont_pos c s = do {
+    let k = {{ fromInteger (toSignedInteger c) : Z Q }};
+    cross <- prove_print cvc5 {{ \y -> crossMulC c y }};
+    bound <- prove_print (w4_unint_bitwuzla []) {{ \y -> mulBound c y }};
+    chain <- prove_print yices {{ \x b y -> posChain s k x b y }};
+    prove_print (do {
+        y <- goal_intro "y";
+        let p = {{ sext c * sext y : [64] }};
+        goal_insert_and_specialize cross [y];
+        goal_insert_and_specialize bound [y];
+        goal_insert_and_specialize mont_ok [p];
+        goal_insert_and_specialize chain [{{ toZ (mont p) }}, {{ toZ64 p }}, {{ toZ y }}];
+        w4_unint_z3 unint;
+    }) {{ \y -> mulMontOk c s y }};
+};
+
+let mulmont_neg c s = do {
+    let cp = {{ - c }};
+    let k = {{ fromInteger (toSignedInteger cp) : Z Q }};
+    cross <- prove_print cvc5 {{ \y -> crossMulC cp y }};
+    bound <- prove_print (w4_unint_bitwuzla []) {{ \y -> mulBound c y /\ mulBound cp y }};
+    neg <- prove_print w4 {{ \y -> negMul c y }};
+    chain <- prove_print yices {{ \x bn b y -> negChain s k x bn b y }};
+    prove_print (do {
+        y <- goal_intro "y";
+        let p = {{ sext c * sext y : [64] }};
+        let pp = {{ sext cp * sext y : [64] }};
+        goal_insert_and_specialize cross [y];
+        goal_insert_and_specialize bound [y];
+        goal_insert_and_specialize neg [y];
+        goal_insert_and_specialize cross_neg64 [pp];
+        goal_insert_and_specialize mont_ok [p];
+        goal_insert_and_specialize chain [{{ toZ (mont p) }}, {{ toZ64 p }}, {{ toZ64 pp }}, {{ toZ y }}];
+        w4_unint_z3 unint;
+    }) {{ \y -> mulMontOk c s y }};
+};
+
+let mulmont c s = if eval_bool {{ (c : [32]) >$ 0 }} then mulmont_pos c s else mulmont_neg c s;
+
+// The ntt table entry m: zetas[m] = c and zeta^BitRev8(m) = s.
+let mulmont_ntt m c s = do {
+    print (str_concat "== mulmont ntt " (show (eval_int m)));
+    prove_print w4 {{ zetasC @ (m : [8]) == c /\ zetaZ m == s }};
+    mulmont c s;
+};
+
+// The invntt_tomont constant for m: -zetas[m] = c and -zeta^BitRev8(m) = s.
+let mulmont_inv m c s = do {
+    print (str_concat "== mulmont inv " (show (eval_int m)));
+    prove_print w4 {{ - (zetasC @ (m : [8])) == c /\ negate (zetaZ m) == s }};
+    mulmont c s;
+};

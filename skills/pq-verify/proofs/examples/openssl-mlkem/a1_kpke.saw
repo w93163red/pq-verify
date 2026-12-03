@@ -1,0 +1,17 @@
+// K-PKE (FIPS 203 Algorithms 13-15) for OpenSSL ML-KEM-1024: decrypt_cpa,
+// encrypt_cpa and genkey (K-PKE.KeyGen is inlined there), composed from
+// the proved lower functions on ONE module load. See a1_KPKE.cry.
+//
+// a1_ntt.saw (included unchanged) loads build/ml_kem.bc and proves the NTT
+// pair and its spec theorems (ntt_spec, invntt_spec) on this load. Every
+// other leaf is verified again below on the same load, with the spec text
+// of a1_mult.saw, a1_codec.saw and a1_compress.saw, except where noted.
+
+include "a1_ntt.saw";
+let assume_leaves = false;
+include "a1_kpke_imports.saw";
+include "a1_kpke_c.saw";
+include "a1_kpke_dec_glue.saw";
+include "a1_kpke_enc_glue.saw";
+include "a1_kpke_key_glue.saw";
+print "a1_kpke.saw done";

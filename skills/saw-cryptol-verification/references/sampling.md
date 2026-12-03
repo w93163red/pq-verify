@@ -1,0 +1,31 @@
+# Proving the samplers (rejection samplers, CBD, XOF-driven matrix generation)
+
+Worked examples: `proofs/examples/openssl-mlkem/a1_Sample.cry` (ML-KEM) and `proofs/examples/dilithium-mldsa/a27_sample.cry` (ML-DSA).
+
+- **Symbolic-index array writes.** SAW lowers `update r i v` with a symbolic `i` through `bvToNat`, which leaves the solvers stuck on Integer terms. In the mirror, write the update as a comprehension instead: `[ if k == i then v else x | x <- r | k <- [0 .. 255] ]`.
+- **Rejection loops (`rej_uniform`).** Return the 256-entry output as one `llvm_points_to` per coefficient, using `for (eval_list {{ [0 .. 255] : [256][16] }})`, not as a single array goal. Solver time still grows fast with the number of loop iterations. Prove the C equal to a bit-exact mirror at a small buffer that still reaches every loop path, for example 16 iterations: cut off after d1, cut off after d2, and buffer runs out first. Then link the mirror to the spec algorithm with a one-iteration step lemma in Cryptol (`contStep` says one C iteration equals one Algorithm 7 step, offset by the caller's `c`) plus a lemma for the return value. Record the induction over iterations and over calls as a paper argument, and the full-size buffer contract as an `llvm_unsafe_assume_spec` that every result states.
+- **CBD.** Split `map toZ (cbdModel buf) == SamplePolyCBD buf` at the bits each coefficient reads. That gives three pieces: a bitvector-only statement over the bit groups, an `:exhaust` over the 2^(2*eta) per-coefficient values, and the spec equal to `map cbdSpec (groupBy (BytesToBits buf))`.
+- **XOF overrides with ghost state.** For an incremental SHAKE API, keep the absorbed bytes in the first words of the state array and a phase number in the position field (absorbed 0, 32, 33 or 34 bytes, finalized, squeezed). The squeeze override returns an uninterpreted `xofFirst (absorbed)`, so the proof holds for any stream. Write no override for a second squeeze. The bound "the first blocks are enough" is then checked, because the proof fails if a path that squeezes again is feasible. Prove the absorb order (seed, then x, then y) as its own step, so a mutant that swaps i and j is caught.
+- **Spec functions marked `private`.** Copy them out verbatim with a generator script that the run script reruns, and record the source line ranges. If you need a stream-parameterized variant (to test inputs that need extra XOF blocks), allow only named, exact line edits and fail if any edit does not match exactly once.
+- **Spec functions over infinite streams** (cryptol-specs `SampleNTT` filters `[inf]`). These link only by test. Label the random `:check` runs as tests in the output, and add one concrete seed found by search that needs the extra block.
+
+## On-demand XOF squeezes (BoringSSL style)
+
+Some code squeezes 168-byte blocks until 256 coefficients are accepted, instead of taking a fixed prefix. Give the squeeze override a ghost block counter `k` in the XOF state, require `k < K`, and return `xofBlocks(B) @ k` with `xofBlocks` uninterpreted. State the precondition `fills`, which says the first K blocks fill the entry. Measure how often it fails on a uniform stream with P[Binomial(112*K, 3329/4096) < 256]. Each block has 56 byte triples, so 112 candidates. For BoringSSL, K = 4 gives about 2.2e-32 per entry, while K = 3 gives 0.0083. Add a negative control that drops `fills`. The run must then fail at squeeze K+1 with "No override specification applies". An unbounded proof would need SAW cutpoints in the source.
+
+## CPU-feature branches (AVX2 against portable)
+
+A symbolic `OPENSSL_get_ia32cap` result merges both paths, and every later call then matches all overrides. Instead, give the override a ghost bit that returns all-ones or all-zeros, and run one proof per value of the bit. That covers both paths separately.
+
+## A large output array written through symbolic offsets
+
+Reading a 256-entry array after symbolic-offset stores took SAW past 8 GB in both memory models. Prove it by parts: the counter, the range, memory safety, then per-coefficient points-to slices. If the late slices are too slow (BoringSSL took about 20 s per coefficient at index 0-7, and more than 3 min at 248-255), assume the rest. Then say exactly which indices are assumed, and what evidence covers them.
+
+## ML-DSA samplers
+
+- **Split a two-call rejection sampler by the first call's count.** pq-crystals dilithium `poly_uniform` calls `rej_uniform(coeffs, 256, ...)`, then `rej_uniform(coeffs + c1, 256 - c1, ...)` if more is needed. With c1 symbolic, the second call's pointer offset is symbolic. Prove one `llvm_verify` per value c1 = 0..256 (257 cases, sharded over JOBS). In each case the offset is concrete. Prove separately that the count never exceeds len (`uniCountStep`), so the cases cover every stream. Mutant drivers should use cases such as c1 = 128 and 250. At c1 = 0, a stale-buffer mutant can loop forever, because the first-call override also matches a second call with len 256.
+- **Do not put an XOF-derived Cryptol term in an override's `llvm_precond`.** Applying that override stalled past 8 GB. Use a conditional postcondition instead. It says the output is the entry when the stream fills, and a fresh unknown value otherwise.
+- **Concrete bytes from a Cryptol ghost term drive branches only under `enable_what4_eval`.**
+- **Build per-element override terms with `eval_list` and `nth`, not one `{{ }}` quote per index.** That took one case in the Dilithium example from 21 s to 1.3 s.
+- **Test streams for a sampler must reach every branch.** An LCG byte stream did not catch a mutant in the SampleInBall swap, because the LCG's middle byte steps through an arithmetic progression, so no sample ever landed on an earlier position. Derive test streams from a hash, and add a check that each stream hits the branch (`chalTestSwaps`).
+- **SampleInBall (`poly_challenge`) on a symbolic stream did not finish.** SAW cannot decide the do-while rejection branches. Path-sat does not see the Cryptol precondition, and What4 range analysis does not bound `x mod n`. The paths multiplied past 8 GB. The fallback is fixed streams with the sign bytes left symbolic, which checks the sign and swap logic for all sign values on those streams.

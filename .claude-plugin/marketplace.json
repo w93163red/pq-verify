@@ -1,0 +1,17 @@
+{
+  "name": "pq-verify",
+  "owner": {
+    "name": "pq-verify maintainers"
+  },
+  "description": "pq-verify: check post-quantum implementations against FIPS 203, 204, 205 and SP 800-208.",
+  "plugins": [
+    {
+      "name": "pq-verify",
+      "source": "./",
+      "description": "Check a repository's post-quantum (FIPS 203, 204, 205, SP 800-208) implementation against its standard.",
+      "author": {
+        "name": "pq-verify maintainers"
+      }
+    }
+  ]
+}

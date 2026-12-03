@@ -1,0 +1,206 @@
+/*
+ * poly_pointwise_montgomery and polyvecl_pointwise_acc_montgomery (poly.c,
+ * polyvec.c; ML-DSA-87, l = 7) against FIPS 204's NTT-domain product
+ * MultiplyNTT (Algorithm 45) and its sum over l (the row of MatrixVectorNTT,
+ * Algorithm 48), with the Montgomery factor 2^-32.
+ */
+module a27_acc where
+
+import Model
+import Lemmas
+import Spec87 as Spec
+
+type LL = 7
+
+// Inputs: |x| < 16 q. Then |x y| < 256 q^2 < 2^31 q, montgomery_reduce's
+// range. The callers stay inside it: ntt outputs are < 9 q (a27_lemmas.saw's
+// pass bounds), ExpandA entries lie in [0, q).
+B16 = 16 * 8380417 : [32]
+
+/* ---------- the C, bit-exact ---------- */
+
+// poly_pointwise_montgomery
+pwMirror : Poly -> Poly -> Poly
+pwMirror a b = [mont (mul64 (sext x) (sext y)) | x <- a | y <- b]
+
+// Named so that the product glue can leave the 64-bit product uninterpreted.
+mul64 : [64] -> [64] -> [64]
+mul64 a b = a * b
+
+// poly_add
+addMirror : Poly -> Poly -> Poly
+addMirror a b = a + b
+
+// polyvecl_pointwise_acc_montgomery: w = pw u0 v0, then w = w + pw ui vi.
+accMirror : [LL]Poly -> [LL]Poly -> Poly
+accMirror u v = foldl addMirror (pwMirror (u @ 0) (v @ 0))
+                  [pwMirror ui vi | ui <- drop`{1} u | vi <- drop`{1} v]
+
+/* ---------- scalar lemmas ---------- */
+
+// |x| < 2^27 (16 q < 2^27).
+inB27 : [32] -> Bit
+inB27 x = inB (2^^27) x
+
+absB : [32] -> [32]
+absB x = if x <$ 0 then - x else x
+
+// bv: the product is in montgomery_reduce's range.
+mulRange : [32] -> [32] -> Bit
+mulRange x y = (inB B16 x /\ inB B16 y) ==> inB64 MONTB (mul64 (sext x) (sext y))
+
+// The product crossing toZ64 (x y) = toZ x * toZ y, for |x|, |y| < 2^27.
+// cvc5 and z3 time out on it whole, and cvc5 closes only the nonnegative
+// case, so signs are split off first:
+// bv: sext x is +- sext |x|.
+sextAbs : [32] -> Bit
+sextAbs x = inB27 x ==> ((sext x : [64]) == (if x <$ 0 then - sext (absB x) else sext (absB x))
+                         /\ (0 <=$ absB x) /\ (absB x <$ 2^^27))
+
+// bv (z3 rewriting): negation moves out of a product.
+negMulL : [64] -> [64] -> Bit
+negMulL a b = mul64 (- a) b == - mul64 a b
+negMulR : [64] -> [64] -> Bit
+negMulR a b = mul64 a (- b) == - mul64 a b
+negMulLR : [64] -> [64] -> Bit
+negMulLR a b = mul64 (- a) (- b) == mul64 a b
+
+// Integer values, named so that glue can leave them uninterpreted.
+si32 : [32] -> Integer
+si32 x = toSignedInteger x
+si64 : [64] -> Integer
+si64 x = toSignedInteger x
+
+// cross (cvc5): the nonnegative product does not wrap.
+mulNonneg : [32] -> [32] -> Bit
+mulNonneg x y = ((0 <=$ x) /\ (x <$ 2^^27) /\ (0 <=$ y) /\ (y <$ 2^^27)) ==>
+  si64 (mul64 (sext x) (sext y)) == mulI (si32 x) (si32 y)
+
+// Integer (z3): sign rules for the product, so the glue stays linear.
+mulSigns : Integer -> Integer -> Bit
+mulSigns a b = mulI (- a) b == - mulI a b /\ mulI a (- b) == - mulI a b /\ mulI (- a) (- b) == mulI a b
+
+// cross (cvc5): negation commutes with the Integer value.
+intNeg64 : [64] -> Bit
+intNeg64 p = inB64 (2^^62) p ==> si64 (- p) == - si64 p
+intAbs : [32] -> Bit
+intAbs x = inB27 x ==> si32 x == (if x <$ 0 then - si32 (absB x) else si32 (absB x))
+// bv: |x| |y| < 2^54.
+mulAbsRange : [32] -> [32] -> Bit
+mulAbsRange x y = ((0 <=$ x) /\ (x <$ 2^^27) /\ (0 <=$ y) /\ (y <$ 2^^27)) ==> inB64 (2^^62) (mul64 (sext x) (sext y))
+
+// glue: the signed product does not wrap.
+mulExactS : [32] -> [32] -> Bit
+mulExactS x y = (inB27 x /\ inB27 y) ==> si64 (mul64 (sext x) (sext y)) == mulI (si32 x) (si32 y)
+
+// Named so that glue stays linear: z3 and yices stall once Z q's mod
+// encoding meets a product of two unknowns, even when congruence suffices.
+toZI : Integer -> Z Q
+toZI a = fromInteger a
+mulZ : Z Q -> Z Q -> Z Q
+mulZ a b = a * b
+
+// z3: toZ and toZ64 through the named conversions.
+toZdef : [32] -> Bit
+toZdef x = toZ x == toZI (si32 x)
+toZ64def : [64] -> Bit
+toZ64def p = toZ64 p == toZI (si64 p)
+
+// Integer to Z q (z3): fromInteger is a ring homomorphism for products.
+mulHomZ : Integer -> Integer -> Bit
+mulHomZ a b = toZI (mulI a b) == mulZ (toZI a) (toZI b)
+
+// glue: the crossing.
+crossMul2 : [32] -> [32] -> Bit
+crossMul2 x y = (inB27 x /\ inB27 y) ==> toZ64 (mul64 (sext x) (sext y)) == mulZ (toZ x) (toZ y)
+
+// The Montgomery factor, named so the polynomial-level glue is congruence only.
+scaleC : Z Q -> Z Q
+scaleC x = montInv * x
+
+
+// One coefficient of poly_pointwise_montgomery.
+pwScalarOk : [32] -> [32] -> Bit
+pwScalarOk x y = (inB B16 x /\ inB B16 y) ==>
+  (toZ (mont (mul64 (sext x) (sext y))) == scaleC (mulZ (toZ x) (toZ y)) /\ inB `Q (mont (mul64 (sext x) (sext y))))
+
+/* ---------- one coefficient of the accumulation ---------- */
+
+// What polyvecl_pointwise_acc_montgomery computes for one coefficient:
+// m_0 + m_1 + ... + m_6 in int32, m_i = mont (u_i v_i), added left to right.
+pmS : [LL][32] -> [LL][32] -> [LL][32]
+pmS us vs = [mont (mul64 (sext u) (sext v)) | u <- us | v <- vs]
+
+accPartials : [LL][32] -> [LL][32] -> [LL][32]
+accPartials us vs = ps
+  where ms = pmS us vs
+        ps = [ms @ 0] # [s + m | s <- ps | m <- drop`{1} ms]
+
+accS : [LL][32] -> [LL][32] -> [32]
+accS us vs = last (accPartials us vs)
+
+// Partial sums: |m_0 + .. + m_i| < (i + 1) q < 2^30, so no int32 add wraps.
+accScalarOk : [LL][32] -> [LL][32] -> Bit
+accScalarOk us vs = (all (inB B16) us /\ all (inB B16) vs) ==>
+  (toZ (accS us vs) == scaleC (sumZ [mulZ (toZ u) (toZ v) | u <- us | v <- vs])
+   /\ inB (7 * `Q) (accS us vs))
+
+// Z q addition and sum, named so the accumulation glue is congruence only
+// (yices did not finish it in 5 minutes with Z q addition interpreted).
+addZ : Z Q -> Z Q -> Z Q
+addZ a b = a + b
+sumZ : {n} (fin n) => [n](Z Q) -> Z Q
+sumZ xs = foldl addZ 0 xs
+
+// cvc5: addOk with the named addition.
+addOkZ : [32] -> [32] -> Bit
+addOkZ x y = (inB (2^^30) x /\ inB (2^^30) y) ==> toZ (x + y) == addZ (toZ x) (toZ y)
+
+// z3: scaleC distributes over addZ, and 0 is addZ's unit.
+scaleAdd : Z Q -> Z Q -> Bit
+scaleAdd a b = scaleC (addZ a b) == addZ (scaleC a) (scaleC b)
+addZero : Z Q -> Bit
+addZero a = addZ 0 a == a
+
+/* ---------- the statements ---------- */
+
+scaleM : [256](Z Q) -> [256](Z Q)
+scaleM a = [montInv * x | x <- a]
+
+// poly_pointwise_montgomery: c = 2^-32 MultiplyNTT(a, b), |c_i| < q.
+pwOk : Poly -> Poly -> Bit
+pwOk a b = (within B16 a /\ within B16 b) ==>
+  (toSpec (pwMirror a b) == scaleM (Spec::MultiplyNTT (toSpec a) (toSpec b)) /\ within `Q (pwMirror a b))
+
+// polyvecl_pointwise_acc_montgomery: w = 2^-32 sum_i MultiplyNTT(u_i, v_i)
+// (one row of MatrixVectorNTT, Algorithm 48), |w_i| < 7 q.
+accOk : [LL]Poly -> [LL]Poly -> Bit
+accOk u v = (all (within B16) u /\ all (within B16) v) ==>
+  (toSpec (accMirror u v) == scaleM (sum [Spec::MultiplyNTT (toSpec ui) (toSpec vi) | ui <- u | vi <- v])
+   /\ within (7 * `Q) (accMirror u v))
+
+// pwOk and accOk with the spec side already in coefficient form. Once mulZ
+// and scaleC unfold, these are pwOk and accOk term for term.
+pwOkC : Poly -> Poly -> Bit
+pwOkC a b = (within B16 a /\ within B16 b) ==>
+  (toSpec (pwMirror a b) == [scaleC (mulZ (toZ x) (toZ y)) | x <- a | y <- b] /\ within `Q (pwMirror a b))
+
+accOkC : [LL]Poly -> [LL]Poly -> Bit
+accOkC u v = (all (within B16) u /\ all (within B16) v) ==>
+  (toSpec (accMirror u v) == [scaleC (sumZ [mulZ (toZ x) (toZ y) | x <- us | y <- vs]) | us <- transpose u | vs <- transpose v]
+   /\ within (7 * `Q) (accMirror u v))
+
+// The spec side's running sums, built as sumZ builds them.
+accZSums : [LL][32] -> [LL][32] -> [LL + 1](Z Q)
+accZSums us vs = scanl addZ 0 [mulZ (toZ u) (toZ v) | u <- us | v <- vs]
+
+// bv (yices, from pwScalarOk's range): every partial sum and term is small.
+accBounds : [LL][32] -> [LL][32] -> Bit
+accBounds us vs = (all (inB B16) us /\ all (inB B16) vs) ==>
+  (all (inB (2^^30)) (accPartials us vs) /\ all (inB (2^^30)) (pmS us vs) /\ inB (7 * `Q) (accS us vs))
+
+// One addition of the accumulation: partial sum i is 2^-32 times the spec's
+// running sum i + 1.
+accStep : [8] -> [LL][32] -> [LL][32] -> Bit
+accStep i us vs = (all (inB B16) us /\ all (inB B16) vs) ==>
+  toZ (accPartials us vs @ i) == scaleC (accZSums us vs @ (i + 1))

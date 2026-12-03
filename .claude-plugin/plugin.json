@@ -1,0 +1,24 @@
+{
+  "name": "pq-verify",
+  "version": "0.1.0",
+  "description": "Check a repository's ML-KEM, ML-DSA, SLH-DSA, LMS/HSS or XMSS implementation against its NIST standard: validated oracles, ACVP vectors, screening checklists, an agent-written differential-test harness with negative controls, a report, and a generated rerun skill.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "post-quantum",
+    "ML-KEM",
+    "ML-DSA",
+    "SLH-DSA",
+    "LMS",
+    "XMSS",
+    "FIPS 203",
+    "FIPS 204",
+    "FIPS 205",
+    "ACVP",
+    "conformance"
+  ],
+  "author": {
+    "name": "pq-verify maintainers"
+  },
+  "homepage": "https://github.com/w93163red/pq-verify",
+  "repository": "https://github.com/w93163red/pq-verify"
+}

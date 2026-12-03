@@ -1,0 +1,78 @@
+/*
+ * poly.c's packers (polyt1_pack, polyw1_pack, polyeta_pack, polyt0_pack,
+ * polyz_pack) against FIPS 204 SimpleBitPack / BitPack (Algorithms 16, 17;
+ * cryptol-specs Specification.cry), ML-DSA-87 widths.
+ */
+module Packing where
+
+import Spec87 as Spec
+
+// Little-endian bit packing of 256 c-bit fields, the layout FIPS 204's
+// IntegerToBits and BitsToBytes give.
+packLE : {c} (fin c) => [256][c] -> [32 * c][8]
+packLE xs = [reverse b | b <- groupBy`{8} (join [reverse x | x <- xs])]
+
+// What the C stores: the low c bits of each coefficient (SimpleBitPack), or
+// of b - coefficient (BitPack).
+simpleMirror : {c} (fin c, c <= 32) => [256][32] -> [32 * c][8]
+simpleMirror a = packLE [drop`{32 - c} x | x <- a]
+
+bitMirror : {c} (fin c, c <= 32) => [32] -> [256][32] -> [32 * c][8]
+bitMirror b a = packLE [drop`{32 - c} (b - x) | x <- a]
+
+// Named so that glue proofs can leave the Integer conversions uninterpreted.
+sint32 : [32] -> Integer
+sint32 x = toSignedInteger x
+
+uintN : {c} (fin c) => [c] -> Integer
+uintN x = toInteger x
+
+sints : [256][32] -> [256]Integer
+sints a = [sint32 x | x <- a]
+
+inR : [32] -> [32] -> [32] -> Bit
+inR lo hi x = lo <=$ x /\ x <=$ hi
+
+inRange : [32] -> [32] -> [256][32] -> Bit
+inRange lo hi a = all (inR lo hi) a
+
+/* Lemmas (packing.saw). */
+
+// z3: IntegerToBits is the bit-reversal of the value's bits.
+bitsOk : {c} (fin c, c > 0) => [c] -> Bit
+bitsOk x = Spec::IntegerToBits`{c} (uintN x) == reverse x
+
+// z3: BitsToBytes groups bits into bytes, least significant first.
+bytesOk : {n} (fin n) => [8 * n] -> Bit
+bytesOk z = Spec::BitsToBytes z == [reverse b | b <- groupBy`{8} z]
+
+// cvc5: for x in range, b - x as an Integer is the c-bit value C stores.
+diffOk : {c} (fin c, c <= 32) => [32] -> [32] -> [32] -> [32] -> Bit
+diffOk b lo hi x = inR lo hi x ==>
+  (toSignedInteger b - sint32 x == uintN (drop`{32 - c} (b - x)))
+
+// cvc5: for 0 <= x < 2^c, x is its low c bits.
+lowOk : {c} (fin c, c <= 32) => [32] -> Bit
+lowOk x = inR 0 (2^^`c - 1) x ==> (sint32 x == uintN (drop`{32 - c} x))
+
+/* The five statements: C output (= mirror, packing.saw) is the spec's. */
+
+// pkEncode: SimpleBitPack`{2^10 - 1} on t1, 0 <= t1 <= 1023.
+t1Ok : [256][32] -> Bit
+t1Ok a = inRange 0 1023 a ==> Spec::SimpleBitPack`{1023} (sints a) == simpleMirror`{10} a
+
+// w1Encode: SimpleBitPack`{(q-1)/(2 gamma2) - 1 = 15} on w1, 0 <= w1 <= 15.
+w1Ok : [256][32] -> Bit
+w1Ok a = inRange 0 15 a ==> Spec::SimpleBitPack`{15} (sints a) == simpleMirror`{4} a
+
+// skEncode: BitPack`{eta, eta} on s1, s2, -2 <= s <= 2.
+etaOk : [256][32] -> Bit
+etaOk a = inRange (-2) 2 a ==> Spec::BitPack`{2, 2} (sints a) == bitMirror`{3} 2 a
+
+// skEncode: BitPack`{2^12 - 1, 2^12} on t0, -(2^12 - 1) <= t0 <= 2^12.
+t0Ok : [256][32] -> Bit
+t0Ok a = inRange (-4095) 4096 a ==> Spec::BitPack`{4095, 4096} (sints a) == bitMirror`{13} 4096 a
+
+// sigEncode: BitPack`{gamma1 - 1, gamma1} on z, -(gamma1 - 1) <= z <= gamma1.
+zOk : [256][32] -> Bit
+zOk a = inRange (-(2^^19 - 1)) (2^^19) a ==> Spec::BitPack`{2^^19 - 1, 2^^19} (sints a) == bitMirror`{20} (2^^19) a

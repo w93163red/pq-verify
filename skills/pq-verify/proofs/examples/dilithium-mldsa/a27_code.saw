@@ -1,0 +1,62 @@
+// The C functions of ref/reduce.c, ref/ntt.c and ref/rounding.c
+// (DILITHIUM_MODE 5, built with -fwrapv, see run.sh) equal their bit-exact
+// mirrors in Model.cry on every input. lemmas.saw then gives the mirrors'
+// meaning in FIPS 204 terms.
+
+import "Model.cry";
+
+m <- llvm_load_module "build/dilithium.bc";
+
+let fn name = str_concat "pqcrystals_dilithium5_ref_" name;
+
+let scalar32 name f = llvm_verify m (fn name) [] false (do {
+    a <- llvm_fresh_var "a" (llvm_int 32);
+    llvm_execute_func [llvm_term a];
+    llvm_return (llvm_term {{ f a }});
+}) z3;
+
+montgomery_reduce_ov <- llvm_verify m (fn "montgomery_reduce") [] false (do {
+    a <- llvm_fresh_var "a" (llvm_int 64);
+    llvm_execute_func [llvm_term a];
+    llvm_return (llvm_term {{ mont a }});
+}) z3;
+reduce32_ov <- scalar32 "reduce32" {{ reduce32 }};
+caddq_ov <- scalar32 "caddq" {{ caddq }};
+freeze_ov <- scalar32 "freeze" {{ freeze }};
+
+let poly_inplace f = do {
+    a <- llvm_fresh_var "a" (llvm_array 256 (llvm_int 32));
+    p <- llvm_alloc (llvm_array 256 (llvm_int 32));
+    llvm_points_to p (llvm_term a);
+    llvm_execute_func [p];
+    llvm_points_to p (llvm_term {{ f a }});
+};
+
+ntt_ov <- time (llvm_verify m (fn "ntt") [montgomery_reduce_ov] false
+    (poly_inplace {{ nttModel }}) (w4_unint_z3 ["mont"]));
+invntt_ov <- time (llvm_verify m (fn "invntt_tomont") [montgomery_reduce_ov] false
+    (poly_inplace {{ invModel }}) (w4_unint_z3 ["mont"]));
+
+let split_out name f = llvm_verify m (fn name) [] false (do {
+    a <- llvm_fresh_var "a" (llvm_int 32);
+    p <- llvm_alloc (llvm_int 32);
+    llvm_execute_func [p, llvm_term a];
+    llvm_points_to p (llvm_term {{ (f a).1 }});
+    llvm_return (llvm_term {{ (f a).0 }});
+}) z3;
+power2round_ov <- split_out "power2round" {{ power2round }};
+decompose_ov <- split_out "decompose" {{ decompose }};
+
+make_hint_ov <- llvm_verify m (fn "make_hint") [] false (do {
+    a0 <- llvm_fresh_var "a0" (llvm_int 32);
+    a1 <- llvm_fresh_var "a1" (llvm_int 32);
+    llvm_execute_func [llvm_term a0, llvm_term a1];
+    llvm_return (llvm_term {{ make_hint a0 a1 }});
+}) z3;
+use_hint_ov <- llvm_verify m (fn "use_hint") [] false (do {
+    a <- llvm_fresh_var "a" (llvm_int 32);
+    h <- llvm_fresh_var "h" (llvm_int 32);
+    llvm_execute_func [llvm_term a, llvm_term h];
+    llvm_return (llvm_term {{ use_hint a h }});
+}) z3;
+print "code.saw: all C functions equal their mirrors";

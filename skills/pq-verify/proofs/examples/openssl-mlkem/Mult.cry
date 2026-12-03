@@ -1,0 +1,299 @@
+/*
+ * OpenSSL's base multiplication mirrors (MultMirror.cry) against FIPS 203
+ * MultiplyNTTs / BaseCaseMultiply (Algorithms 11, 12) and dotVecVec.
+ *
+ * Relations, for canonical inputs (every coefficient < q), with
+ * toSpec = map toZ16:
+ *   toSpec (multM a b)      == MultiplyNTTs (toSpec a) (toSpec b)
+ *   toSpec (multAddM c a b) == toSpec c + MultiplyNTTs (toSpec a) (toSpec b)
+ *   toSpec (innerM as bs)   == dotVecVec (map toSpec as) (map toSpec bs)
+ * and each output is canonical.
+ *
+ * Proof layers:
+ *   - bitvector-only facts (redBv, prodBnd): SAW z3;
+ *   - zero-extension homomorphisms and ring facts at Z q: Cryptol z3
+ *     (`:prove ...X`), the gamma table: Cryptol `:exhaust gammaOkX`;
+ *   - all glue, scalar and array, is stated for any carrier (OpsB) and
+ *     proved at the Integer instance with every carrier function and
+ *     mirror helper uninterpreted, i.e. for all interpretations. Z q embeds
+ *     into Integer through fromZ, so the glue holds at Z q;
+ *   - the carrier-form spec equals SpecNTT::MultiplyNTTs / dotVecVec: SAW z3.
+ */
+module Mult where
+
+import Mirror
+import MultMirror
+import Primitive::Asymmetric::KEM::ML_KEM::Instantiations::ML_KEM1024 as Spec
+import submodule Spec::NTT as SpecNTT
+
+type q = 3329
+// (q-1)^2: one product of canonical values.
+type P = 11075584
+// q + 2 q^2: the range on which reduce's comment promises x mod q.
+type B = 22167811
+
+type OpsB r = { add : r -> r -> r, mul : r -> r -> r, gamma : [7] -> r, zero : r }
+
+toZ : {n} (fin n) => [n] -> Z q
+toZ x = fromInteger (toInteger x)
+
+toZ16 : [16] -> Z q
+toZ16 x = toZ x
+
+toZ32 : [32] -> Z q
+toZ32 x = toZ x
+
+toSpec : Poly16 -> [256](Z q)
+toSpec p = map toZ16 p
+
+// zeta^(2 BitRev7(i) + 1), the BaseCaseMultiply gamma.
+gammaSpec : [7] -> Z q
+gammaSpec i = (17 : Z q) ^^ (2 * toInteger (reverse i) + 1)
+
+ringZB : OpsB (Z q)
+ringZB = { add = \x y -> x + y, mul = \x y -> x * y, gamma = gammaSpec, zero = 0 }
+
+addI : Integer -> Integer -> Integer
+addI x y = x + y
+mulI : Integer -> Integer -> Integer
+mulI x y = x * y
+gammaI : [7] -> Integer
+gammaI i = toInteger i
+zeroI : Integer
+zeroI = 0
+
+ringIB : OpsB Integer
+ringIB = { add = addI, mul = mulI, gamma = gammaI, zero = zeroI }
+
+toI16 : [16] -> Integer
+toI16 x = toInteger x
+toI32 : [32] -> Integer
+toI32 x = toInteger x
+
+lt16 : [16] -> Bit
+lt16 x = x < 3329
+
+canon : Poly16 -> Bit
+canon p = all lt16 p
+
+/* ---------- bitvector-only facts (SAW z3) ---------- */
+
+// reduce x = x mod q on [0, B), written as an exact division.
+redBv : [32] -> Bit
+redBv x = (x < `B) ==>
+  (lt16 r && (k < 2^^16) && (k * 3329 < 2^^28) && (x == k * 3329 + zext r))
+  where
+    r = reduce x
+    k = x / 3329
+
+prodBnd : [16] -> [16] -> Bit
+prodBnd x y = (lt16 x && lt16 y) ==> ((zext x : [32]) * zext y <= `P)
+
+/* ---------- carrier facts: generic statement, Z q instance ---------- */
+
+zextOkG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> [16] -> Bit
+zextOkG t16 t32 x = t32 (zext x) == t16 x
+property zextOkX (x : [16]) = zextOkG toZ16 toZ32 x
+
+prodHomG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r -> [16] -> [16] -> Bit
+prodHomG t16 t32 R x y = t32 (zext x * zext y) == R.mul (t16 x) (t16 y)
+property prodHomX (x : [16]) (y : [16]) = prodHomG toZ16 toZ32 ringZB x y
+
+mulHomG : {r} (Eq r) => ([32] -> r) -> OpsB r -> [32] -> [32] -> Bit
+mulHomG t R u w = ((u < 2^^16) && (w < 2^^16)) ==> (t (u * w) == R.mul (t u) (t w))
+property mulHomX (u : [16]) (w : [16]) = mulHomG toZ32 ringZB (zext u) (zext w)
+
+addHomG : {r} (Eq r) => ([32] -> r) -> OpsB r -> [32] -> [32] -> Bit
+addHomG t R u w = ((u < 2^^28) && (w < 2^^28)) ==> (t (u + w) == R.add (t u) (t w))
+property addHomX (u : [28]) (w : [28]) = addHomG toZ32 ringZB (zext u) (zext w)
+
+qZeroG : {r} (Eq r) => ([32] -> r) -> OpsB r -> r -> r -> Bit
+qZeroG t R y z = (t 3329 == R.zero) && (R.mul y R.zero == R.zero) && (R.add R.zero z == z)
+property qZeroX (y : Z q) (z : Z q) = qZeroG toZ32 ringZB y z
+
+assocG : {r} (Eq r) => OpsB r -> r -> r -> r -> Bit
+assocG R x y z = R.add (R.add x y) z == R.add x (R.add y z)
+property assocX (x : Z q) (y : Z q) (z : Z q) = assocG ringZB x y z
+
+// exhaustive (128)
+gammaOkG : {r} (Eq r) => ([16] -> r) -> OpsB r -> [7] -> Bit
+gammaOkG t16 R i = (t16 (root16 i) == R.gamma i) && lt16 (root16 i)
+property gammaOkX (i : [7]) = gammaOkG toZ16 ringZB i
+
+/* ---------- scalar glue (generic) ---------- */
+
+redOkG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> [32] -> Bit
+redOkG t16 t32 x = (x < `B) ==> ((t16 (reduce x) == t32 x) && lt16 (reduce x))
+
+redOkFromG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r -> [32] -> Bit
+redOkFromG t16 t32 R x = hyps ==> redOkG t16 t32 x
+  where
+    r = reduce x
+    k = x / 3329
+    hyps = redBv x && mulHomG t32 R k 3329 && addHomG t32 R (k * 3329) (zext r)
+        && zextOkG t16 t32 r && qZeroG t32 R (t32 k) (t16 r)
+
+specLo : {r} OpsB r -> r -> r -> r -> r -> r -> r
+specLo R a0 a1 b0 b1 g = R.add (R.mul a0 b0) (R.mul (R.mul a1 b1) g)
+
+specHi : {r} OpsB r -> r -> r -> r -> r -> r
+specHi R a0 a1 b0 b1 = R.add (R.mul a0 b1) (R.mul a1 b0)
+
+canon4 : [16] -> [16] -> [16] -> [16] -> Bit
+canon4 a0 a1 b0 b1 = lt16 a0 && lt16 a1 && lt16 b0 && lt16 b1
+
+// The lemma instances one coefficient pair needs, with the carry-in c
+// (pass c = 0 and addC = False for scalar_mult_generic's pair).
+pairHyps : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r
+           -> [7] -> [16] -> [16] -> [16] -> [16] -> Bit
+pairHyps t16 t32 R i a0 a1 b0 b1 =
+    prodBnd a1 b1 && prodHomG t16 t32 R a1 b1 && redOkG t16 t32 p11
+    && gammaOkG t16 R i && prodBnd m g && prodHomG t16 t32 R m g
+    && prodBnd a0 b0 && prodHomG t16 t32 R a0 b0
+    && prodBnd a0 b1 && prodHomG t16 t32 R a0 b1
+    && prodBnd a1 b0 && prodHomG t16 t32 R a1 b0
+  where
+    p11 = (zext a1 : [32]) * zext b1
+    m = reduce p11
+    g = root16 i
+
+multPairOkG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r
+              -> [7] -> [16] -> [16] -> [16] -> [16] -> Bit
+multPairOkG t16 t32 R i a0 a1 b0 b1 = canon4 a0 a1 b0 b1 ==>
+    ((t16 lo == specLo R (t16 a0) (t16 a1) (t16 b0) (t16 b1) (R.gamma i)) && lt16 lo
+     && (t16 hi == specHi R (t16 a0) (t16 a1) (t16 b0) (t16 b1)) && lt16 hi)
+  where
+    lo = multLo i a0 a1 b0 b1
+    hi = multHi a0 a1 b0 b1
+
+multPairFromG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r
+                -> [7] -> [16] -> [16] -> [16] -> [16] -> Bit
+multPairFromG t16 t32 R i a0 a1 b0 b1 = hyps ==> multPairOkG t16 t32 R i a0 a1 b0 b1
+  where
+    m = reduce ((zext a1 : [32]) * zext b1)
+    t = (zext m : [32]) * zext (root16 i)
+    p00 = (zext a0 : [32]) * zext b0
+    p01 = (zext a0 : [32]) * zext b1
+    p10 = (zext a1 : [32]) * zext b0
+    hyps = pairHyps t16 t32 R i a0 a1 b0 b1
+        && addHomG t32 R p00 t && redOkG t16 t32 (p00 + t)
+        && addHomG t32 R p01 p10 && redOkG t16 t32 (p01 + p10)
+
+multAddPairOkG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r
+                 -> [7] -> [16] -> [16] -> [16] -> [16] -> [16] -> [16] -> Bit
+multAddPairOkG t16 t32 R i c0 c1 a0 a1 b0 b1 = (canon4 a0 a1 b0 b1 && lt16 c0 && lt16 c1) ==>
+    ((t16 lo == R.add (t16 c0) (specLo R (t16 a0) (t16 a1) (t16 b0) (t16 b1) (R.gamma i))) && lt16 lo
+     && (t16 hi == R.add (t16 c1) (specHi R (t16 a0) (t16 a1) (t16 b0) (t16 b1))) && lt16 hi)
+  where
+    lo = multAddLo i c0 a0 a1 b0 b1
+    hi = multAddHi c1 a0 a1 b0 b1
+
+multAddPairFromG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r
+                   -> [7] -> [16] -> [16] -> [16] -> [16] -> [16] -> [16] -> Bit
+multAddPairFromG t16 t32 R i c0 c1 a0 a1 b0 b1 = hyps ==> multAddPairOkG t16 t32 R i c0 c1 a0 a1 b0 b1
+  where
+    m = reduce ((zext a1 : [32]) * zext b1)
+    t = (zext m : [32]) * zext (root16 i)
+    p00 = (zext a0 : [32]) * zext b0
+    p01 = (zext a0 : [32]) * zext b1
+    p10 = (zext a1 : [32]) * zext b0
+    s0 = zext c0 + p00
+    s1 = zext c1 + p01
+    hyps = pairHyps t16 t32 R i a0 a1 b0 b1
+        && zextOkG t16 t32 c0 && addHomG t32 R (zext c0) p00 && addHomG t32 R s0 t
+        && redOkG t16 t32 (s0 + t)
+        && assocG R (t16 c0) (t32 p00) (t32 t)
+        && zextOkG t16 t32 c1 && addHomG t32 R (zext c1) p01 && addHomG t32 R s1 p10
+        && redOkG t16 t32 (s1 + p10)
+        && assocG R (t16 c1) (t32 p01) (t32 p10)
+
+/* ---------- array glue (generic) ---------- */
+
+// BaseCaseMultiply over the carrier, pair by pair.
+specMul : {r} OpsB r -> [256]r -> [256]r -> [256]r
+specMul R a b = join [ pair i | i <- [0 .. 127 : [7]] ]
+  where
+    pair i = [ specLo R (a @ j) (a @ (j + 1)) (b @ j) (b @ (j + 1)) (R.gamma i)
+             , specHi R (a @ j) (a @ (j + 1)) (b @ j) (b @ (j + 1)) ]
+      where j = 2 * (zext i : [9])
+
+// e + BaseCaseMultiply, pair by pair.
+specAcc : {r} OpsB r -> [256]r -> [256]r -> [256]r -> [256]r
+specAcc R e a b = join [ pair i | i <- [0 .. 127 : [7]] ]
+  where
+    pair i = [ R.add (e @ j) (specLo R (a @ j) (a @ (j + 1)) (b @ j) (b @ (j + 1)) (R.gamma i))
+             , R.add (e @ (j + 1)) (specHi R (a @ j) (a @ (j + 1)) (b @ j) (b @ (j + 1))) ]
+      where j = 2 * (zext i : [9])
+
+specInner : {r} OpsB r -> [4][256]r -> [4][256]r -> [256]r
+specInner R as bs =
+  specAcc R (specAcc R (specAcc R (specMul R (as @ 0) (bs @ 0)) (as @ 1) (bs @ 1)) (as @ 2) (bs @ 2))
+          (as @ 3) (bs @ 3)
+
+multOkG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r -> Poly16 -> Poly16 -> Bit
+multOkG t16 t32 R a b = (canon a && canon b) ==>
+  ((map t16 (multM a b) == specMul R (map t16 a) (map t16 b)) && canon (multM a b))
+
+multFromG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r -> Poly16 -> Poly16 -> Bit
+multFromG t16 t32 R a b = all ok [0 .. 127 : [7]] ==> multOkG t16 t32 R a b
+  where
+    ok i = multPairOkG t16 t32 R i (a @ j) (a @ (j + 1)) (b @ j) (b @ (j + 1))
+      where j = 2 * (zext i : [9])
+
+multAddOkG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r -> Poly16 -> Poly16 -> Poly16 -> Bit
+multAddOkG t16 t32 R c a b = (canon c && canon a && canon b) ==>
+  ((map t16 (multAddM c a b) == specAcc R (map t16 c) (map t16 a) (map t16 b)) && canon (multAddM c a b))
+
+multAddFromG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r -> Poly16 -> Poly16 -> Poly16 -> Bit
+multAddFromG t16 t32 R c a b = all ok [0 .. 127 : [7]] ==> multAddOkG t16 t32 R c a b
+  where
+    ok i = multAddPairOkG t16 t32 R i (c @ j) (c @ (j + 1)) (a @ j) (a @ (j + 1)) (b @ j) (b @ (j + 1))
+      where j = 2 * (zext i : [9])
+
+innerOkG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r -> [4]Poly16 -> [4]Poly16 -> Bit
+innerOkG t16 t32 R as bs = (all canon as && all canon bs) ==>
+  ((map t16 (innerM as bs) == specInner R (map (map t16) as) (map (map t16) bs)) && canon (innerM as bs))
+
+innerFromG : {r} (Eq r) => ([16] -> r) -> ([32] -> r) -> OpsB r -> [4]Poly16 -> [4]Poly16 -> Bit
+innerFromG t16 t32 R as bs = hyps ==> innerOkG t16 t32 R as bs
+  where
+    c1 = multM (as @ 0) (bs @ 0)
+    c2 = multAddM c1 (as @ 1) (bs @ 1)
+    c3 = multAddM c2 (as @ 2) (bs @ 2)
+    hyps = multOkG t16 t32 R (as @ 0) (bs @ 0)
+        && multAddOkG t16 t32 R c1 (as @ 1) (bs @ 1)
+        && multAddOkG t16 t32 R c2 (as @ 2) (bs @ 2)
+        && multAddOkG t16 t32 R c3 (as @ 3) (bs @ 3)
+
+/* ---------- the FIPS 203 functions (pure Z q, SAW z3) ---------- */
+
+specMulOk : [256](Z q) -> [256](Z q) -> Bit
+specMulOk a b = specMul ringZB a b == SpecNTT::MultiplyNTTs a b
+
+specAccOk : [256](Z q) -> [256](Z q) -> [256](Z q) -> Bit
+specAccOk e a b = specAcc ringZB e a b == e + SpecNTT::MultiplyNTTs a b
+
+specInnerOk : [4][256](Z q) -> [4][256](Z q) -> Bit
+specInnerOk as bs = specInner ringZB as bs == SpecNTT::dotVecVec as bs
+
+/* ---------- direct random checks of the assembled relation (Cryptol :check) ---------- */
+
+canonize : [256][12] -> Poly16
+canonize v = [ zext x % 3329 | x <- v ]
+
+multSpec : Poly16 -> Poly16 -> Bit
+multSpec a b = (toSpec (multM a b) == SpecNTT::MultiplyNTTs (toSpec a) (toSpec b)) && canon (multM a b)
+
+multAddSpec : Poly16 -> Poly16 -> Poly16 -> Bit
+multAddSpec c a b = (toSpec (multAddM c a b) == toSpec c + SpecNTT::MultiplyNTTs (toSpec a) (toSpec b))
+                    && canon (multAddM c a b)
+
+innerSpec : [4]Poly16 -> [4]Poly16 -> Bit
+innerSpec as bs = (toSpec (innerM as bs) == SpecNTT::dotVecVec (map toSpec as) (map toSpec bs))
+                  && canon (innerM as bs)
+
+property multSpecCheck a b = multSpec (canonize a) (canonize b)
+property multAddSpecCheck c a b = multAddSpec (canonize c) (canonize a) (canonize b)
+property innerSpecCheck as bs = innerSpec (map canonize as) (map canonize bs)
+// Every coefficient q - 1: the largest values reduce sees.
+property innerSpecWorst = innerSpec (repeat (repeat 3328)) (repeat (repeat 3328))

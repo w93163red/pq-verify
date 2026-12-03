@@ -1,0 +1,282 @@
+/*
+ * poly.c sampling (ML-DSA-87): rej_uniform, rej_eta, poly_uniform,
+ * poly_uniform_eta, poly_uniform_gamma1, poly_challenge, against FIPS 204
+ * Algorithms 29-34 (cryptol-specs Specification.cry: SampleInBall, RejNTTPoly,
+ * RejBoundedPoly, ExpandA, ExpandS, ExpandMask).
+ *
+ * rejUniAt / rejEtaAt mirror the C loops bit for bit. a27_sample.saw ties
+ * the C to them; the lemmas at the end tie them to the FIPS 204 algorithms.
+ */
+module a27_sample where
+
+import Spec87 as Spec
+import Packing (sint32, sints, inR, inRange)
+import a27_unpack (bitUnMirror)
+
+type Byte = [8]
+type Poly = [256][32]
+type q = 8380417
+
+// r with entry i set to v, as a comprehension: SAW lowers `update r i v`
+// with a symbolic i through bvToNat, which stalls the solvers.
+put : Poly -> [32] -> [32] -> Poly
+put r i v = [ if k == i then v else x | x <- r | k <- [0 .. 255] ]
+
+/* ---------------- rej_uniform ---------------- */
+
+// The 23-bit candidate rej_uniform reads from three bytes.
+uniCand : [3]Byte -> [32]
+uniCand [b0, b1, b2] = ((zext b0 : [32]) || (zext b1 << 8) || (zext b2 << 16)) && 0x007FFFFF
+
+// One loop iteration of rej_uniform(a, len, buf, buflen) on (ctr, a), where
+// the C's a starts `base` entries into the array this mirror holds (base = 0
+// for the SAW proofs; poly_uniform's second call passes coeffs + ctr). An
+// iteration the C does not run (ctr >= len) is a no-op here.
+rejUniStep : [32] -> [32] -> ([32], Poly) -> [3]Byte -> ([32], Poly)
+rejUniStep base len (ctr, r) t =
+    if (ctr < len) /\ (v < `q) then (ctr + 1, put r (base + ctr) v) else (ctr, r)
+  where v = uniCand t
+
+rejUniAt : {m} (fin m) => [32] -> [32] -> Poly -> [3 * m]Byte -> ([32], Poly)
+rejUniAt base len r0 buf = foldl (rejUniStep base len) (0, r0) (split buf)
+
+/* ---------------- rej_eta (ETA == 2) ---------------- */
+
+// The C's coefficient for a nibble t < 15: 2 - (t mod 5), mod 5 done as
+// t - (205 t >> 10) 5, all in uint32 and stored to int32.
+etaCoeff : [32] -> [32]
+etaCoeff t = 2 - (t - ((205 * t) >> 10) * 5)
+
+rejEtaStep : [32] -> [32] -> ([32], Poly) -> Byte -> ([32], Poly)
+rejEtaStep base len (ctr, r) b =
+    if ctr < len then (ctr2, r2) else (ctr, r)
+  where
+    t0 = (zext b : [32]) && 0x0000000F
+    t1 = (zext b : [32]) >> 4
+    (ctr1, r1) = if t0 < 15 then (ctr + 1, put r (base + ctr) (etaCoeff t0)) else (ctr, r)
+    (ctr2, r2) = if (t1 < 15) /\ (ctr1 < len) then (ctr1 + 1, put r1 (base + ctr1) (etaCoeff t1))
+                 else (ctr1, r1)
+
+rejEtaAt : {m} (fin m) => [32] -> [32] -> Poly -> [m]Byte -> ([32], Poly)
+rejEtaAt base len r0 buf = foldl (rejEtaStep base len) (0, r0) buf
+
+/* ---------------- full-size contracts, as the SAW overrides state them ----
+ * Monomorphic, so the composed proofs keep them uninterpreted. The output
+ * is meaningful at indices below the count; an override writes only those.
+ */
+uniCount840 : [32] -> [840]Byte -> [32]
+uniCount840 len b = (rejUniAt 0 len zero b).0
+uniOut840 : [32] -> [840]Byte -> Poly
+uniOut840 len b = (rejUniAt 0 len zero b).1
+uniCount168 : [32] -> [168]Byte -> [32]
+uniCount168 len b = (rejUniAt 0 len zero b).0
+uniOut168 : [32] -> [168]Byte -> Poly
+uniOut168 len b = (rejUniAt 0 len zero b).1
+
+etaCount136 : [32] -> [136]Byte -> [32]
+etaCount136 len b = (rejEtaAt 0 len zero b).0
+etaOut136 : [32] -> [136]Byte -> Poly
+etaOut136 len b = (rejEtaAt 0 len zero b).1
+
+/* ---------------- trusted XOF streams (FIPS 204 Section 3.7) ----------------
+ * The squeeze overrides return blocks of these. The composed proofs keep
+ * them uninterpreted, so they hold for every byte stream; the overrides
+ * state that the C's SHAKE calls return these (trusted).
+ */
+type K128 = 6   // SHAKE128 blocks poly_uniform may squeeze (5 + 1)
+type K256 = 2   // SHAKE256 blocks poly_uniform_eta may squeeze (1 + 1)
+type KG = 5     // SHAKE256 blocks poly_uniform_gamma1 squeezes
+
+// G(rho || j || i) of RejNTTPoly, first K128 168-byte blocks.
+xof128 : [34]Byte -> [K128][168]Byte
+xof128 inp = split (take (Spec::G`{inf} inp))
+
+// H(rho' || nonce) of RejBoundedPoly / ExpandMask, first 5 136-byte blocks.
+xof256 : [66]Byte -> [5][136]Byte
+xof256 inp = split (take (Spec::H`{inf} inp))
+
+// The two little-endian nonce bytes the stream init functions absorb.
+le16 : [16] -> [2]Byte
+le16 n = [drop n, drop (n >> 8)]
+
+/* ---------------- poly_uniform ---------------- */
+
+// poly_uniform's call sequence on its K128 blocks: rej_uniform on the first
+// five, then (while ctr < 256) on one more. Entries at or above the final
+// count are not written (the C leaves them as they were).
+type Blk128 = [K128][168]Byte
+
+uniFirst : Blk128 -> [840]Byte
+uniFirst blks = join (take`{5} blks)
+
+uniC1 : Blk128 -> [32]
+uniC1 blks = uniCount840 256 (uniFirst blks)
+
+// The entry and the fill condition for a given first count c1. The case
+// proofs in a27_sample.saw pass c1 as a literal, so every index is concrete.
+uniEntryAt : [32] -> Blk128 -> Poly
+uniEntryAt c1 blks = [ if k < c1 then o1 @ k else o2 @ (k - c1) | k <- [0 .. 255] ]
+  where
+    o1 = uniOut840 256 (uniFirst blks)
+    o2 = uniOut168 (256 - c1) (blks @ 5)
+
+uniFillsAt : [32] -> Blk128 -> Bit
+uniFillsAt c1 blks = (c1 == 256) \/ (c1 + uniCount168 (256 - c1) (blks @ 5) == 256)
+
+uniEntry : Blk128 -> Poly
+uniEntry blks = uniEntryAt (uniC1 blks) blks
+
+// The precondition: at most six blocks give 256 coefficients.
+uniFills : Blk128 -> Bit
+uniFills blks = uniFillsAt (uniC1 blks) blks
+
+/* ---------------- poly_uniform_eta ---------------- */
+
+type Blk256 = [K256][136]Byte
+
+etaC1 : Blk256 -> [32]
+etaC1 blks = etaCount136 256 (blks @ 0)
+
+etaEntryAt : [32] -> Blk256 -> Poly
+etaEntryAt c1 blks = [ if k < c1 then o1 @ k else o2 @ (k - c1) | k <- [0 .. 255] ]
+  where
+    o1 = etaOut136 256 (blks @ 0)
+    o2 = etaOut136 (256 - c1) (blks @ 1)
+
+etaFillsAt : [32] -> Blk256 -> Bit
+etaFillsAt c1 blks = (c1 == 256) \/ (c1 + etaCount136 (256 - c1) (blks @ 1) == 256)
+
+etaEntry : Blk256 -> Poly
+etaEntry blks = etaEntryAt (etaC1 blks) blks
+
+// The precondition: at most two blocks give 256 coefficients.
+etaFills : Blk256 -> Bit
+etaFills blks = etaFillsAt (etaC1 blks) blks
+
+// The SHAKE256 blocks poly_uniform_eta reads.
+etaBlocks : [66]Byte -> Blk256
+etaBlocks inp = take`{K256} (xof256 inp)
+
+/* ---------------- poly_uniform_gamma1 ---------------- */
+
+// polyz_unpack's mirror (a27_unpack.saw), monomorphic so that proofs can
+// keep it uninterpreted.
+zUnpack : [640]Byte -> Poly
+zUnpack v = bitUnMirror`{20} (2^^19) v
+
+// polyz_unpack on the first 640 of five squeezed blocks.
+gammaEntry : [66]Byte -> Poly
+gammaEntry inp = zUnpack (take`{640} (join (xof256 inp)))
+
+/* ---------------- poly_challenge (SampleInBall) ---------------- */
+
+type Blk256c = [2][136]Byte
+
+// H(c~) of SampleInBall, first two 136-byte blocks.
+xof256c : [64]Byte -> Blk256c
+xof256c inp = split (take (Spec::H`{inf} inp))
+
+// The 64 sign bits: the first eight bytes, little endian.
+chalSigns : Blk256c -> [64]
+chalSigns blks = join (reverse (take`{8} (join blks)))
+
+// One accepted sample: c[i] = c[b]; c[b] = 1 - 2 (signs & 1); signs >>= 1.
+chalSwap : (Poly, [64]) -> ([32], Byte) -> (Poly, [64])
+chalSwap (c, signs) (i, b) = (put (put c i (c @ b)) (zext b) (drop (1 - 2 * (signs && 1))), signs >> 1)
+
+// A rejection pattern: rs @ (i - 196) bytes are rejected (> i) before the
+// sample for i. chalPos gives the stream offset of each accepted byte.
+type Pat = [60][16]
+
+chalPos : Pat -> [60][16]
+chalPos rs = [ p + r | p <- starts | r <- rs ]
+  where starts = [8] # [ p + r + 1 | p <- starts | r <- rs ]
+
+// The streams with pattern rs inside the two blocks.
+patOk : Pat -> Blk256c -> Bit
+patOk rs blks = and [ (p < 272) /\ ((s @ p) <= drop i)
+                      /\ and [ ~ (k < r) \/ ((s @ (if k < r then p - r + k else p)) > drop i)
+                            | k <- [0 .. 255] ]
+                    | p <- chalPos rs | r <- rs | (i : [32]) <- [196 .. 255] ]
+  where s = join blks
+
+// poly_challenge's output on a stream with pattern rs.
+chalAt : Pat -> Blk256c -> Poly
+chalAt rs blks = (foldl chalSwap (zero, chalSigns blks)
+                        [ (i, s @ p) | (i : [32]) <- [196 .. 255] | p <- chalPos rs ]).0
+  where s = join blks
+
+// The general mirror (concrete evaluation only: the scan recurses on the
+// bytes): the C loop over the two blocks; 272 marks a stream that runs out.
+chalScan : [272]Byte -> [32] -> [16] -> [16]
+chalScan s i p = if p >= 272 then 272 else if zext (s @ p) <= i then p else chalScan s i (p + 1)
+
+chalMirror : Blk256c -> ([16], Poly)
+chalMirror blks = (st.0, (foldl step (zero, chalSigns blks) (zip [196 .. 255] ps)).0)
+  where
+    s = join blks
+    ps = [ chalScan s i p | (i : [32]) <- [196 .. 255] | p <- [8] # [ q + 1 | q <- ps ] ] : [60][16]
+    st = (ps ! 0, ())
+    step acc (i, p) = if p >= 272 then acc else chalSwap acc (i, s @ p)
+
+chalFills : Blk256c -> Bit
+chalFills blks = (chalMirror blks).0 < 272
+
+// The rejection patterns a27_sample.saw proves poly_challenge on: none;
+// a few scattered ones; 128 for i = 196, so the sample comes from the
+// second block (the squeeze inside the loop).
+pat0 : Pat
+pat0 = zero
+
+patScatter : Pat
+patScatter = [ if j == 0 then 1 else if j == 10 then 2 else if j == 30 then 1
+               else if j == 58 then 1 else 0 | (j : [8]) <- [0 .. 59] ]
+
+patCross : Pat
+patCross = [ if j == 0 then 128 else 0 | (j : [8]) <- [0 .. 59] ]
+
+// A stream with pattern rs built from any bytes x: a sample position for i
+// gets x mod (i + 1) (<= i), a rejected position i + 1 + (x - i - 1) mod
+// (255 - i) (> i), the rest stay. Both maps are the identity on bytes
+// already on their side (shapeId). All in 8 bits, so What4's range analysis decides
+// every rejection branch of the C on it.
+shape : Pat -> Blk256c -> Blk256c
+shape rs x = split [ fix k b | b <- join x | (k : [16]) <- [0 .. 271] ]
+  where
+    fix k b = foldl (\acc (i, p, r) ->
+                        if k == p then (if i == 255 then b else b % (i + 1))
+                        else if (k < p) /\ (k + r >= p) then (i + 1) + (b - (i + 1)) % (255 - i)
+                        else acc)
+                    b [ (i, p, r) | (i : [8]) <- [196 .. 255] | p <- chalPos rs | r <- rs ]
+
+// The rejection pattern of a stream (a fold, so SAW can evaluate it).
+patOf : Blk256c -> Pat
+patOf blks = (foldl step (196 : [16], 0 : [16], zero : Pat) (drop`{8} (join blks))).2
+  where
+    step (i, r, ps) b =
+        if i > 255 then (i, r, ps)
+        else if zext b <= i then (i + 1, 0, update ps (i - 196) r)
+        else (i, r + 1, ps)
+
+// Test streams for poly_challenge, after 8 sign bytes: pseudo-random
+// (s = 0, 2: some bytes rejected), or the rest of the first block 0xff, so
+// every sample comes from the second block (s = 1).
+chalTestRest : [8] -> [264]Byte
+chalTestRest s = if s == 1 then (repeat`{128} 0xff) # testBytes`{136} 3 else testBytes`{264} (s + 4)
+
+/* ---------------- concrete test buffers ---------------- */
+
+// s = 1: all 0xff (every candidate rejected); s = 2: pseudo-random with every
+// third 3-byte group 0xff (a third of rej_uniform's candidates and of
+// rej_eta's nibbles rejected); otherwise pseudo-random (a multiply-xorshift
+// hash of the index, seeded by s; an LCG's middle byte steps through an
+// arithmetic progression, so poly_challenge never hit an earlier sample).
+testBytes : {n} (fin n) => [8] -> [n]Byte
+testBytes s = [ f k | (k : [32]) <- take`{n} [0 ...] ]
+  where
+    mix (k : [32]) = h2 ^ (h2 >> 16) : [32]
+      where h0 = (k + zext s * 0x00010001) * 0x9E3779B1
+            h1 = (h0 ^ (h0 >> 15)) * 0x85EBCA6B
+            h2 = h1 ^ (h1 >> 13)
+    hb k = drop (mix k >> 24) : Byte
+    f k = if s == 1 then 0xff else if (s == 2) /\ (k % 9 >= 6) then 0xff else hb k

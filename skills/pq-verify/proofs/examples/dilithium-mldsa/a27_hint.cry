@@ -1,0 +1,176 @@
+/*
+ * packing.c's hint encoding (pack_sig) and decoding (unpack_sig) against
+ * FIPS 204 HintBitPack / HintBitUnpack (Algorithms 20, 21; cryptol-specs
+ * Specification.cry), ML-DSA-87: omega = 75, k = 8, l = 7.
+ */
+module a27_hint where
+
+import Spec87 as Spec
+import Packing
+import a27_unpack
+
+type W = 75
+type KK = 8
+type LL = 7
+type Hint = [KK][256][32]
+
+/* ---------- HintBitPack ---------- */
+
+// The hint the C holds (int32 coefficients) as the spec's R2: nonzero is 1.
+hintBits : Hint -> [KK][256]
+hintBits h = [[c != 0 | c <- p] | p <- h]
+
+// Number of nonzero coefficients. HintBitPack needs at most omega of them;
+// sign.c rejects n > OMEGA before it calls pack_sig.
+hintCount : Hint -> [12]
+hintCount h = sum [zext (popCount p) | p <- hintBits h]
+
+popCount : [256] -> [9]
+popCount p = sum [zext [b] | b <- p]
+
+// What pack_sig's hint loop computes: for each nonzero h[i][j] in row-major
+// order, write j at position k and count k up; after row i, write k at
+// omega + i. Bytes it does not write stay 0.
+hintPackMirror : [KK][256] -> [W + KK][8]
+hintPackMirror h = (foldl packRow (zero, 0) [0 .. KK - 1 : [8]]).0
+  where
+    packRow : ([W + KK][8], [8]) -> [8] -> ([W + KK][8], [8])
+    packRow (y, k) i = (update y' (`W + i) k', k')
+      where (y', k') = foldl (packCol i) (y, k) [0 .. 255 : [8]]
+    packCol : [8] -> ([W + KK][8], [8]) -> [8] -> ([W + KK][8], [8])
+    packCol i (y, k) j = if h @ i @ j then (update y k j, k + 1) else (y, k)
+
+/* ---------- HintBitUnpack, restated with bounded loops ---------- */
+
+// cryptol-specs' HintBitUnpack runs Algorithm 21's while loop (steps 7-14) as a
+// recursion whose stop test is symbolic, so neither SAW nor Cryptol can
+// evaluate it on a symbolic y. This is Algorithm 21 line by line with the
+// while loop bounded: after step 4, First = Index <= y[omega+i] <= omega, so
+// the loop body runs at most omega times per row and omega guarded steps
+// cover it. a27_hint.saw relates the C to this; run.sh checks it equal to
+// cryptol-specs' HintBitUnpack on random and crafted inputs (hintUnpackAgrees).
+//
+// State: (ok, h, Index). ok = False is the spec's "return bottom".
+type St = (Bit, [KK][256], [8])
+
+hintUnpackB : [W + KK][8] -> (Bit, [KK][256])
+hintUnpackB y = (ok /\ leftover, h)
+  where
+    // Steps 1-2, 3-15.
+    (ok, h, idx) = foldl row (True, zero, 0) [0 .. KK - 1 : [8]]
+    row : St -> [8] -> St
+    row (ok', h', ix) i =
+      if ~ ok' then (ok', h', ix)
+      // Steps 4-5.
+      | (y @ (`W + i) < ix) \/ (y @ (`W + i) > `W) then (False, h', ix)
+      // Steps 6-14.
+      else foldl (body i ix (y @ (`W + i))) (True, h', ix) [0 .. W - 1 : [8]]
+    body : [8] -> [8] -> [8] -> St -> [8] -> St
+    body i first s (ok', h', ix) _ =
+      // Step 7 (loop test).
+      if ~ ok' \/ ~ (ix < s) then (ok', h', ix)
+      // Steps 8-11.
+      | (ix > first) /\ (y @ (ix - 1) >= y @ ix) then (False, h', ix)
+      // Steps 12-13.
+      else (True, update h' i (update (h' @ i) (y @ ix) True), ix + 1)
+    // Steps 16-19.
+    leftover = and [ (j >= idx) ==> (y @ j == 0) | j <- [0 .. W - 1 : [8]] ]
+
+// What unpack_sig returns, and the hint it leaves when it returns 0.
+unpackRet : [W + KK][8] -> [32]
+unpackRet y = if (hintUnpackB y).0 then 0 else 1
+
+hintInts : [KK][256] -> Hint
+hintInts h = [[zext [b] | b <- p] | p <- h]
+
+// The restatement agrees with cryptol-specs' HintBitUnpack on y.
+hintUnpackAgrees : [W + KK][8] -> Bit
+hintUnpackAgrees y = case Spec::HintBitUnpack y of
+    Some h -> (hintUnpackB y).0 /\ (hintUnpackB y).1 == h
+    None -> ~ (hintUnpackB y).0
+
+/* ---------- inputs for the agreement check ----------
+ * Random 83-byte strings almost always fail step 4, so most checks run on
+ * encodings built to sit on each malformed-input boundary. */
+
+// A valid encoding: n indices (taken from r, sorted and deduplicated per row
+// by construction) and nondecreasing counts.
+// cuts: cumulative counts per row (clamped to n); vals: index values.
+validEnc : [KK][7] -> [W][8] -> [8] -> [W + KK][8]
+validEnc cuts vals n = idxs # cnts
+  where
+    cnts = [min n (min `W (zext c)) | c <- sortCuts cuts]
+    starts = [0] # take`{KK - 1} cnts
+    // Index j in row r gets 3 * (j - start r) + (vals @ j && 1): strictly
+    // increasing inside each row, so the spec accepts it.
+    idxs = [ if j < cnts ! 0 then rowVal j else 0 | j <- [0 .. W - 1 : [8]] ]
+    rowVal j = 3 * (j - rowStart j) + (vals @ j && 1)
+    rowStart j = foldl (\acc (st, ct) -> if (j >= st) /\ (j < ct) then st else acc) 0 (zip starts cnts)
+
+sortCuts : [KK][7] -> [KK][7]
+sortCuts cs = sort cs
+
+// Malformed variants of a valid encoding: change one byte at position p to v.
+poke : [W + KK][8] -> [8] -> [8] -> [W + KK][8]
+poke y p v = update y (p % (`W + `KK)) v
+
+hintAgreesValid : [KK][7] -> [W][8] -> [8] -> Bit
+hintAgreesValid cuts vals n = hintUnpackAgrees (validEnc cuts vals n)
+
+hintAgreesPoke : [KK][7] -> [W][8] -> [8] -> [8] -> [8] -> Bit
+hintAgreesPoke cuts vals n p v = hintUnpackAgrees (poke (validEnc cuts vals n) p v)
+
+// Valid encodings decode to a hint, so the checks above cover acceptance.
+validAccepted : [KK][7] -> [W][8] -> [8] -> Bit
+validAccepted cuts vals n = (hintUnpackB (validEnc cuts vals n)).0
+
+/* ---------- crafted boundary inputs, with the expected verdict ---------- */
+
+enc : {n} (fin n, n <= W) => [n][8] -> [KK][8] -> [W + KK][8]
+enc idxs cnts = (idxs # zero) # cnts
+
+crafted : [12]([W + KK][8], Bit)
+crafted =
+  [ (zero, True)                                                   // empty hint
+  , (enc [3, 9] [2, 2, 2, 2, 2, 2, 2, 2], True)                    // two in row 0
+  , (enc [5, 5] [1, 2, 2, 2, 2, 2, 2, 2], True)                    // same index, two rows
+  , (enc [5, 5] [2, 2, 2, 2, 2, 2, 2, 2], False)                   // repeated index in a row
+  , (enc [9, 3] [2, 2, 2, 2, 2, 2, 2, 2], False)                   // decreasing in a row
+  , (enc [3, 9] [2, 1, 2, 2, 2, 2, 2, 2], False)                   // count goes down
+  , (enc [3, 9] [2, 2, 2, 2, 2, 2, 2, 76], False)                  // count > omega
+  , (enc [3, 9, 7] [2, 2, 2, 2, 2, 2, 2, 2], False)                // nonzero leftover byte
+  , (enc [255] [0, 0, 0, 0, 0, 0, 0, 1], True)                     // index 255, last row
+  , ([0 .. 74] # [75, 75, 75, 75, 75, 75, 75, 75], True)           // omega indices
+  , ([0 .. 74] # [74, 74, 74, 74, 74, 74, 74, 75], True)           // omega, split rows
+  , ([0 .. 74] # [75, 75, 75, 75, 75, 75, 75, 74], False)          // last count < previous
+  ]
+
+hintCraftedOk : Bit
+hintCraftedOk = and [ hintUnpackAgrees y /\ ((hintUnpackB y).0 == ok) | (y, ok) <- crafted ]
+
+// Negative control for a27_hint_agree.sh: crafted case 3 repeats an index,
+// so the restatement must reject it and this must be refuted.
+hintNegControl : Bit
+hintNegControl = (hintUnpackB (crafted @ 3).0).0
+
+/* ---------- concrete inputs for a27_hint.saw ----------
+ * SAW cannot finish pack_sig on a symbolic hint (see a27_hint.saw), so the
+ * C runs on these concrete hints against cryptol-specs' own HintBitPack, with c and z
+ * symbolic. */
+
+// Hints for pack_sig: at most omega nonzero coefficients, some of them not 1
+// (the C tests != 0).
+oneAt : [11] -> Hint
+oneAt p = split [ if zext i == p then 1 else 0 | (i : [11]) <- [0 .. 2047] ]
+
+hintOf : {n} (fin n) => [n][11] -> [32] -> Hint
+hintOf ps v = split [ if elem (i : [11]) ps then v else 0 | i <- [0 .. 2047] ]
+
+packCases : [6]Hint
+packCases =
+  [ zero
+  , hintOf [ 27 * i | i <- [0 .. 74] ] 1
+  , hintOf [ i | i <- [0 .. 74] ] 1
+  , hintOf [ 2047 - i | i <- [0 .. 74] ] 1
+  , hintOf [ 255, 256, 1000, 1023, 1024, 2047 ] (-7)
+  , hintOf [ 13 * i + 5 | i <- [0 .. 39] ] 0x80000000 ]

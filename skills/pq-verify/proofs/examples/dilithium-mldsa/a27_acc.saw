@@ -1,0 +1,209 @@
+// poly_pointwise_montgomery and polyvecl_pointwise_acc_montgomery (ML-DSA-87)
+// against FIPS 204 MultiplyNTT and its sum over l = 7, times 2^-32.
+// C == mirror (a27_acc.cry) with montgomery_reduce as an override (mont
+// uninterpreted), then the mirror's meaning in Z q. Tactics: bitwuzla (bv),
+// cvc5 via bin/cvc5 (one-operation crossings), z3 (glue with mont, mul64 and
+// toZ uninterpreted; z3 rewrites negation out of products).
+
+enable_experimental;
+import "Layered.cry";
+import "Model.cry";
+import "Lemmas.cry";
+import "a27_acc.cry";
+include "a27_mont.saw";
+
+m <- llvm_load_module "build/a27h/acc.bc";
+let fn name = str_concat "pqcrystals_dilithium5_ref_" name;
+let code_solver fns = w4_unint_z3 fns;
+
+let poly = llvm_array 256 (llvm_int 32);
+let fresh_poly name = do {
+    a <- llvm_fresh_var name poly;
+    p <- llvm_alloc_readonly poly;
+    llvm_points_to p (llvm_term a);
+    return (a, p);
+};
+
+print "== montgomery_reduce";
+mont_ov <- llvm_verify m (fn "montgomery_reduce") [] false (do {
+    a <- llvm_fresh_var "a" (llvm_int 64);
+    llvm_execute_func [llvm_term a];
+    llvm_return (llvm_term {{ mont a }});
+}) z3;
+
+print "== poly_pointwise_montgomery";
+pw_ov <- time (llvm_verify m (fn "poly_pointwise_montgomery") [mont_ov] false (do {
+    (a, pa) <- fresh_poly "a";
+    (b, pb) <- fresh_poly "b";
+    c <- llvm_alloc poly;
+    llvm_execute_func [c, pa, pb];
+    llvm_points_to c (llvm_term {{ pwMirror a b }});
+}) (code_solver ["mont"]));
+
+// sign.c:336 calls it with c == b (polyveck_pointwise_poly_montgomery(&t1, &cp, &t1)).
+print "== poly_pointwise_montgomery c == b";
+time (llvm_verify m (fn "poly_pointwise_montgomery") [mont_ov] false (do {
+    (a, pa) <- fresh_poly "a";
+    b <- llvm_fresh_var "b" poly;
+    pb <- llvm_alloc poly;
+    llvm_points_to pb (llvm_term b);
+    llvm_execute_func [pb, pa, pb];
+    llvm_points_to pb (llvm_term {{ pwMirror a b }});
+}) (code_solver ["mont"]));
+
+// polyvecl_pointwise_acc_montgomery calls poly_add(w, w, &t).
+print "== poly_add w == a";
+add_ov <- time (llvm_verify m (fn "poly_add") [] false (do {
+    a <- llvm_fresh_var "a" poly;
+    pa <- llvm_alloc poly;
+    llvm_points_to pa (llvm_term a);
+    (b, pb) <- fresh_poly "b";
+    llvm_execute_func [pa, pa, pb];
+    llvm_points_to pa (llvm_term {{ addMirror a b }});
+}) z3);
+
+print "== polyvecl_pointwise_acc_montgomery";
+acc_ov <- time (llvm_verify m (fn "polyvecl_pointwise_acc_montgomery") [pw_ov, add_ov] false (do {
+    u <- llvm_fresh_var "u" (llvm_array 7 poly);
+    pu <- llvm_alloc_readonly (llvm_array 7 poly);
+    llvm_points_to pu (llvm_term u);
+    v <- llvm_fresh_var "v" (llvm_array 7 poly);
+    pv <- llvm_alloc_readonly (llvm_array 7 poly);
+    llvm_points_to pv (llvm_term v);
+    w <- llvm_alloc poly;
+    llvm_execute_func [w, pu, pv];
+    llvm_points_to w (llvm_term {{ accMirror u v }});
+}) (code_solver ["mont", "mul64"]));
+
+
+mul_range <- step "mul range" (w4_unint_bitwuzla []) {{ \x y -> mulRange x y }};
+sext_abs <- step "sext abs" (w4_unint_bitwuzla []) {{ \x -> sextAbs x }};
+neg_l <- step "neg mul l" (w4_unint_z3 []) {{ \a b -> negMulL a b }};
+neg_r <- step "neg mul r" (w4_unint_z3 []) {{ \a b -> negMulR a b }};
+neg_lr <- step "neg mul lr" (w4_unint_z3 []) {{ \a b -> negMulLR a b }};
+abs_range <- step "abs mul range" (w4_unint_bitwuzla []) {{ \x y -> mulAbsRange x y }};
+mul_nonneg <- step "mul nonneg" cvc5 {{ \x y -> mulNonneg x y }};
+int_neg64 <- step "int neg64" cvc5 {{ \p -> intNeg64 p }};
+int_abs <- step "int abs" cvc5 {{ \x -> intAbs x }};
+mul_hom <- step "mul hom" z3 {{ \a b -> mulHomZ a b }};
+mul_signs <- step "mul signs" z3 {{ \a b -> mulSigns a b }};
+
+mul_exact <- step "mul exact" (do {
+    x <- goal_intro "x";
+    y <- goal_intro "y";
+    let ax = {{ sext (absB x) : [64] }};
+    let ay = {{ sext (absB y) : [64] }};
+    goal_insert_and_specialize sext_abs [x];
+    goal_insert_and_specialize sext_abs [y];
+    goal_insert_and_specialize neg_l [ax, ay];
+    goal_insert_and_specialize neg_r [ax, ay];
+    goal_insert_and_specialize neg_lr [ax, ay];
+    goal_insert_and_specialize abs_range [{{ absB x }}, {{ absB y }}];
+    goal_insert_and_specialize mul_nonneg [{{ absB x }}, {{ absB y }}];
+    goal_insert_and_specialize int_neg64 [{{ mul64 ax ay }}];
+    goal_insert_and_specialize int_abs [x];
+    goal_insert_and_specialize int_abs [y];
+    goal_insert_and_specialize mul_signs [{{ si32 (absB x) }}, {{ si32 (absB y) }}];
+    w4_unint_yices ["mul64", "si32", "si64", "mulI"];
+}) {{ \x y -> mulExactS x y }};
+to_z <- step "toZ def" z3 {{ \x -> toZdef x }};
+to_z64 <- step "toZ64 def" z3 {{ \p -> toZ64def p }};
+
+cross_mul2 <- step "cross mul2" (do {
+    x <- goal_intro "x";
+    y <- goal_intro "y";
+    goal_insert_and_specialize mul_exact [x, y];
+    goal_insert_and_specialize to_z [x];
+    goal_insert_and_specialize to_z [y];
+    goal_insert_and_specialize to_z64 [{{ mul64 (sext x) (sext y) }}];
+    goal_insert_and_specialize mul_hom [{{ si32 x }}, {{ si32 y }}];
+    w4_unint_yices ["mul64", "si32", "si64", "toZ", "toZ64", "mulI", "toZI", "mulZ"];
+}) {{ \x y -> crossMul2 x y }};
+
+pw_scalar <- step "pw scalar" (do {
+    x <- goal_intro "x";
+    y <- goal_intro "y";
+    let p = {{ mul64 (sext x) (sext y) }};
+    goal_insert_and_specialize mul_range [x, y];
+    goal_insert_and_specialize cross_mul2 [x, y];
+    goal_insert_and_specialize mont_ok [p];
+    w4_unint_yices ["mont", "mul64", "toZ", "toZ64", "mulZ"];
+}) {{ \x y -> pwScalarOk x y }};
+
+
+// Polynomial level in two steps: the coefficient form, with every scalar
+// function uninterpreted (yices), then the spec's MultiplyNTT / sum, which
+// evaluates to that same form once mulZ and scaleC unfold (z3). One step
+// with MultiplyNTT left uninterpreted ran past 10 minutes.
+let idx = eval_list {{ [0 .. 255] : [256][8] }};
+pw_c <- step "pointwise coeff form" (do {
+    a <- goal_intro "a";
+    b <- goal_intro "b";
+    for idx (\i -> goal_insert_and_specialize pw_scalar [{{ a @ i }}, {{ b @ i }}]);
+    w4_unint_yices ["mont", "mul64", "toZ", "mulZ", "scaleC"];
+}) {{ \a b -> pwOkC a b }};
+step "poly_pointwise_montgomery spec" (do {
+    a <- goal_intro "a";
+    b <- goal_intro "b";
+    goal_insert_and_specialize pw_c [a, b];
+    w4_unint_z3 ["mont", "mul64", "toZ"];
+}) {{ \a b -> pwOk a b }};
+
+add_ok <- step "add" cvc5 {{ \x y -> addOkZ x y }};
+scale_add <- step "scale add" z3 {{ \a b -> scaleAdd a b }};
+add_zero <- step "add zero" z3 {{ \a -> addZero a }};
+// The accumulation, one addition per step (yices and z3 both stall on all
+// seven at once): partial sum i is 2^-32 times the spec's running sum i + 1.
+acc_bounds <- step "acc bounds" (do {
+    us <- goal_intro "us";
+    vs <- goal_intro "vs";
+    for (eval_list {{ [0 .. 6] : [7][8] }}) (\i ->
+        goal_insert_and_specialize pw_scalar [{{ us @ i }}, {{ vs @ i }}]);
+    w4_unint_yices ["mont", "mul64", "toZ", "mulZ", "scaleC"];
+}) {{ \us vs -> accBounds us vs }};
+let pz = {{ \us vs (i : [8]) -> mulZ (toZ (us @ i)) (toZ (vs @ i)) }};
+let acc_unint = w4_unint_z3 ["mont", "mul64", "toZ", "mulZ", "scaleC", "addZ"];
+acc_step0 <- step "acc step 0" (do {
+    us <- goal_intro "us";
+    vs <- goal_intro "vs";
+    goal_insert_and_specialize pw_scalar [{{ us @ 0 }}, {{ vs @ 0 }}];
+    goal_insert_and_specialize add_zero [{{ pz us vs 0 }}];
+    acc_unint;
+}) {{ \us vs -> accStep 0 us vs }};
+let acc_next prev i = step (str_concat "acc step " (show (eval_int i))) (do {
+    us <- goal_intro "us";
+    vs <- goal_intro "vs";
+    goal_insert_and_specialize prev [us, vs];
+    goal_insert_and_specialize acc_bounds [us, vs];
+    goal_insert_and_specialize pw_scalar [{{ us @ (i : [8]) }}, {{ vs @ i }}];
+    goal_insert_and_specialize add_ok [{{ accPartials us vs @ (i - 1) }}, {{ pmS us vs @ i }}];
+    goal_insert_and_specialize scale_add [{{ accZSums us vs @ i }}, {{ pz us vs i }}];
+    acc_unint;
+}) {{ \us vs -> accStep i us vs }};
+acc_step1 <- acc_next acc_step0 {{ 1 : [8] }};
+acc_step2 <- acc_next acc_step1 {{ 2 : [8] }};
+acc_step3 <- acc_next acc_step2 {{ 3 : [8] }};
+acc_step4 <- acc_next acc_step3 {{ 4 : [8] }};
+acc_step5 <- acc_next acc_step4 {{ 5 : [8] }};
+acc_step6 <- acc_next acc_step5 {{ 6 : [8] }};
+acc_scalar <- step "acc scalar" (do {
+    us <- goal_intro "us";
+    vs <- goal_intro "vs";
+    goal_insert_and_specialize acc_step6 [us, vs];
+    goal_insert_and_specialize acc_bounds [us, vs];
+    acc_unint;
+}) {{ \us vs -> accScalarOk us vs }};
+
+acc_c <- step "acc coeff form" (do {
+    u <- goal_intro "u";
+    v <- goal_intro "v";
+    for idx (\i -> goal_insert_and_specialize acc_scalar [{{ transpose u @ i }}, {{ transpose v @ i }}]);
+    w4_unint_yices ["mont", "mul64", "toZ", "mulZ", "scaleC"];
+}) {{ \u v -> accOkC u v }};
+step "polyvecl_pointwise_acc_montgomery spec" (do {
+    u <- goal_intro "u";
+    v <- goal_intro "v";
+    goal_insert_and_specialize acc_c [u, v];
+    w4_unint_z3 ["mont", "mul64", "toZ"];
+}) {{ \u v -> accOk u v }};
+print "acc.saw: pointwise and accumulate proved";

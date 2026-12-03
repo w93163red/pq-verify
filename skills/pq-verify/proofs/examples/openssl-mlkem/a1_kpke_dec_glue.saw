@@ -1,0 +1,40 @@
+// decM == FIPS 203 K-PKE.Decrypt (a1_KPKE.cry), included by a1_kpke.saw.
+// All glue lemmas are z3 with the named functions uninterpreted.
+
+print "step: decrypt glue";
+let glue_solver fns = w4_unint_z3 fns;
+// The glue at the Integer instance, every parameter and piece uninterpreted.
+time (prove_print (glue_solver ["dcmp11v", "dcmp5v", "ntt", "invNtt", "innerM", "subPoly", "encM1",
+    "absI", "redI", "dUI", "dVI", "nttSI", "invSI", "dotSI", "subSI", "encSI"]) {{ \s c -> decGlueP primsDI s c }});
+// At the FIPS 203 parameters the abstract spec is DecryptS.
+let spec_fns = ["NTT", "NTTInv", "dotVecVec", "Compress", "Decompress"];
+time (prove_print (glue_solver spec_fns) {{ decSpecPZ }});
+time (prove_print (glue_solver spec_fns) {{ decSpecROk }});
+
+print "step: decrypt Z q facts";
+// The Z q instances of the glue's facts, from the per-coefficient facts
+// that a1_kpke_check.sh checks exhaustively.
+let zq_fns = ["toZ16", "decompressC", "compressC", "reduce_once", "Decompress", "Compress"];
+time (prove_print (glue_solver zq_fns) {{ \x -> decFuH x }});
+time (prove_print (glue_solver zq_fns) {{ \x -> decFvH x }});
+time (prove_print (glue_solver zq_fns) {{ \a b -> decFsub a b }});
+time (prove_print (glue_solver zq_fns) {{ \w -> decFenc w }});
+// nttFact / invFact from a1_ntt_math.saw's theorems (Layers' toSpec).
+print "step: NTT facts at toSpecV";
+let by_def = do { unfolding ["toSpecV", "toZ16", "toSpec", "fromIv", "toIv", "toI"]; w4_unint_z3 ["ntt", "invNtt", "NTT", "NTTInv"]; };
+to_spec_v <- prove_print by_def {{ \v -> toSpecV v == toSpec v }};
+time (prove_print (do {
+    v <- goal_intro "v";
+    goal_insert_and_specialize ntt_spec [v];
+    unfolding ["nttFact"];
+    simplify (addsimp to_spec_v empty_ss);
+    w4_unint_z3 ["ntt", "NTT", "toSpec", "reduced"];
+}) {{ \v -> nttFact v }});
+time (prove_print (do {
+    v <- goal_intro "v";
+    goal_insert_and_specialize invntt_spec [v];
+    unfolding ["invFact"];
+    simplify (addsimp to_spec_v empty_ss);
+    w4_unint_z3 ["invNtt", "NTTInv", "toSpec", "reduced"];
+}) {{ \v -> invFact v }});
+print "decrypt glue proved";

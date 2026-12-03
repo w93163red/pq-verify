@@ -1,0 +1,58 @@
+/*
+ * The rounding functions of rounding.c against FIPS 204 Algorithms 35-40
+ * (cryptol-specs Specification.cry, ML-DSA-87). The spec functions act on vectors
+ * [k]Rq coefficient by coefficient; the scalar versions here apply them to
+ * a constant vector and read coefficient [0][0].
+ */
+module Rounding where
+
+import Model
+import Lemmas
+import Spec87 as Spec
+
+type Q = 8380417
+type G2 = 261888
+
+cvec : {t} t -> [8][256]t
+cvec x = repeat (repeat x)
+
+power2RoundSpec : Z Q -> (Integer, Integer)
+power2RoundSpec r = (r1 @ 0 @ 0, r0 @ 0 @ 0)
+  where (r1, r0) = Spec::Power2Round (cvec r)
+
+decomposeSpec : Z Q -> (Integer, Integer)
+decomposeSpec r = (r1 @ 0 @ 0, r0 @ 0 @ 0)
+  where (r1, r0) = Spec::Decompose (cvec r)
+
+makeHintSpec : Z Q -> Z Q -> Bit
+makeHintSpec z r = (Spec::MakeHint (cvec z) (cvec r)) @ 0 @ 0
+
+useHintSpec : Bit -> Z Q -> Integer
+useHintSpec h r = (Spec::UseHint (cvec h) (cvec r)) @ 0 @ 0
+
+std : [32] -> Bit
+std a = (0 <=$ a) /\ (a <$ `Q)
+
+sint : [32] -> Integer
+sint x = toSignedInteger x
+
+// power2round on a standard representative a returns (a1, a0) = Power2Round(a).
+power2roundOk : [32] -> Bit
+power2roundOk a = std a ==> ((sint a1, sint a0) == power2RoundSpec (toZ a))
+  where (a1, a0) = power2round a
+
+decomposeOk : [32] -> Bit
+decomposeOk a = std a ==> ((sint a1, sint a0) == decomposeSpec (toZ a))
+  where (a1, a0) = decompose a
+
+useHintOk : [32] -> [32] -> Bit
+useHintOk a h = (std a /\ (h == 0 \/ h == 1)) ==> (sint (use_hint a h) == useHintSpec (h == 1) (toZ a))
+
+// make_hint as sign.c uses it: a1 = HighBits(w), a0 = LowBits(w) + t with
+// |LowBits(w)| < gamma2 - beta and |t| < gamma2. Then the C hint equals
+// MakeHint(-t, w + t).
+makeHintOk : [32] -> [32] -> Bit
+makeHintOk w t =
+  (std w /\ inB (`G2 - 120) w0 /\ inB `G2 t) ==>
+    ((make_hint (w0 + t) w1 == 1) == makeHintSpec (- toZ t) (toZ w + toZ t))
+  where (w1, w0) = decompose w

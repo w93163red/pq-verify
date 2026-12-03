@@ -1,0 +1,18 @@
+// Imports and setup shared by a1_kpke.saw and a1_kpke_assumed.saw (after m
+// is loaded).
+import "a1_Sample.cry";
+include "a1_sample_evp.saw";
+include "a1_sample_specs.saw";
+import "MultMirror.cry";
+import "Compress.cry";
+import "Codec.cry";
+import "SpecPrivate.cry" as Spec;
+import "a1_KPKE.cry";
+enable_experimental;
+// Leaves already proved by a1_mult.saw, a1_codec.saw and a1_compress.saw
+// (spec text as there, or as noted in a1_kpke_c.saw). a1_kpke.saw proves
+// them again on its own module load; a1_kpke_assumed.saw (mutant runs only)
+// sets assume_leaves and assumes them.
+let leaf name ovs spec tac = if assume_leaves
+    then llvm_unsafe_assume_spec m name spec
+    else llvm_verify m name ovs false spec tac;

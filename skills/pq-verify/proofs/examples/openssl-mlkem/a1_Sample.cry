@@ -1,0 +1,241 @@
+/*
+ * OpenSSL ML-KEM-1024 sampling (crypto/ml_kem/ml_kem.c) against FIPS 203
+ * Algorithms 7 (SampleNTT) and 8 (SamplePolyCBD).
+ *
+ * sampleMirror and cbdMirror mirror the C bit for bit; a1_sample.saw proves
+ * the C equal to them on every input. The rest of this file links the
+ * mirrors to FIPS 203 and is checked by a1_sample_check.sh.
+ *
+ * sample_scalar squeezes 168-byte SHAKE128 blocks on demand until 256
+ * coefficients are accepted (no fixed prefix). The trusted squeeze override
+ * returns block k of xofBlocks B (uninterpreted) and allows k < K only.
+ */
+module a1_Sample where
+
+import a1_SpecSampling as SS
+import SpecPrivate as SP
+
+type q = 3329
+type Byte = [8]
+type Poly16 = [256][16]
+
+/* ---------------- ghost EVP_MD_CTX (trusted overrides only) ---------------- */
+
+// The C never reads an EVP_MD_CTX itself, so the overrides keep their own
+// state in it: algorithm tag, phase (0 initialised, 1 absorbed, 2 output
+// taken), blocks squeezed, and 64 data bytes (the absorbed input for the
+// XOFs, the finished digest for SHA3-256 / SHA3-512).
+type Ctx = [67]Byte
+
+algShake128 = 1 : Byte
+algShake256 = 2 : Byte
+algSha3_256 = 3 : Byte
+algSha3_512 = 4 : Byte
+
+ctxMk : Byte -> Byte -> Byte -> [64]Byte -> Ctx
+ctxMk alg ph k d = [alg, ph, k] # d
+
+ctxData : Ctx -> [64]Byte
+ctxData st = drop`{3} st
+
+/* ---------------- trusted hash models (FIPS 203 eqs. 4.2-4.6) ---------------- */
+
+type K = 4   // SHAKE128 blocks the proofs allow per matrix entry
+
+// The first K SHAKE128 blocks of XOF(B). The proofs keep it uninterpreted,
+// so they hold for any byte stream.
+xofBlocks : [34]Byte -> [K][168]Byte
+xofBlocks B = split (take (SS::XOF B))
+
+// PRF_2(s, b) on the 33-byte buffer s || b that prf() hashes.
+prf2 : [33]Byte -> [128]Byte
+prf2 inp = SS::PRF`{2} (take inp) (inp @ 32)
+
+hashH : [1568]Byte -> [32]Byte
+hashH b = SS::H b
+
+hashG : [33]Byte -> [64]Byte
+hashG b = x # y where (x, y) = SS::G b
+
+/* ---------------- sample_scalar ---------------- */
+
+// r with entry i set to v. A comprehension, because SAW lowers
+// `update r i v` with a symbolic i through bvToNat.
+put : Poly16 -> [32] -> [16] -> Poly16
+put r i v = [ if k == i then v else x | x <- r | k <- [0 .. 255] ]
+
+// The two 12-bit candidates of a 3-byte group, as the C computes them.
+cand1 : Byte -> Byte -> [16]
+cand1 b1 b2 = (zext (b2 && 0x0f) << 8) + zext b1
+
+cand2 : Byte -> Byte -> [16]
+cand2 b2 b3 = (zext b3 << 4) + zext (b2 >> 4)
+
+// One pass of the inner loop body on (j, out): j is (curr - out->c).
+// The C tests curr >= endout before each candidate and breaks; a break
+// also ends the outer loop, so every later triple is a no-op here.
+tripleStep : ([32], Poly16) -> [3]Byte -> ([32], Poly16)
+tripleStep (j, a) [b1, b2, b3] = if j < 256 then (j2, a2) else (j, a)
+  where
+    d1 = cand1 b1 b2
+    d2 = cand2 b2 b3
+    (j1, a1) = if d1 < `q then (j + 1, put a j d1) else (j, a)
+    (j2, a2) = if (j1 < 256) && (d2 < `q) then (j1 + 1, put a1 j1 d2) else (j1, a1)
+
+blockStep : ([32], Poly16) -> [168]Byte -> ([32], Poly16)
+blockStep s blk = foldl tripleStep s (split blk : [56][3]Byte)
+
+// The outer loop over at most K squeezed blocks. Block b is squeezed only
+// while j < 256; an unsqueezed block is a no-op by tripleStep's guard.
+sampleLoop : Poly16 -> [K][168]Byte -> ([32], Poly16)
+sampleLoop r0 blks = foldl blockStep (0, r0) blks
+
+// The counter alone (it never reads the array).
+tripleCount : [32] -> [3]Byte -> [32]
+tripleCount j t = (tripleStep (j, zero) t).0
+
+blockCount : [32] -> [168]Byte -> [32]
+blockCount j blk = foldl tripleCount j (split blk : [56][3]Byte)
+
+countsAfter : [K][168]Byte -> [K + 1][32]
+countsAfter blks = scanl blockCount 0 blks
+
+// Blocks the C squeezes: the first, then one more while j < 256.
+blocksUsed : [K][168]Byte -> Byte
+blocksUsed blks = 1 + sum [ if c < 256 then 1 else 0 | c <- take`{K - 1} (drop`{1} (countsAfter blks)) ]
+
+// The proofs' precondition: K blocks fill all 256 coefficients.
+fills : [K][168]Byte -> Bit
+fills blks = last (countsAfter blks) == 256
+
+property countOk r0 (blks : [K][168]Byte) = (sampleLoop r0 blks).0 == last (countsAfter blks)
+
+entry : Poly16 -> [34]Byte -> Poly16
+entry r0 B = (sampleLoop r0 (xofBlocks B)).1
+
+entryFills : [34]Byte -> Bit
+entryFills B = fills (xofBlocks B)
+
+/* ---------------- cbd_2 ---------------- */
+
+// One coefficient from four bits, as cbd_2 computes it: the difference
+// mod 2^16, plus q when it went negative (constish_time_true = 0u - b).
+cbdHalf : Byte -> [16]
+cbdHalf b = v + (3329 && mask)
+  where
+    v = (zext (b && 1) + zext ((b >> 1) && 1)) - (zext ((b >> 2) && 1) + zext ((b >> 3) && 1)) : [16]
+    mask = 0 - (v >> 15)
+
+cbdMirror : [128]Byte -> Poly16
+cbdMirror buf = join [ [cbdHalf b, cbdHalf (b >> 4)] | b <- buf ]
+
+// CBD on PRF(seed, c).
+noise : [32]Byte -> [8] -> Poly16
+noise seed c = cbdMirror (prf2 (seed # [c]))
+
+/* ---------------- CBD link to FIPS 203 Algorithm 8 ---------------- */
+
+// map toZ (cbdMirror buf) == SamplePolyCBD`{2} buf, split at the four bits
+// b[4i .. 4i+3] that coefficient i reads:
+//   cbdBitsOk: cbdMirror buf == map cbdBits (groupBy`{4} (BytesToBits buf))
+//   cbdCoeff:  toZ (cbdBits c) == cbdSpec c, all 16 values of c
+//   cbdSpecOk: SamplePolyCBD`{2} buf == map cbdSpec (groupBy`{4} (BytesToBits buf))
+// cbdSpec is Algorithm 8 steps 3-5 for eta = 2, written as in cryptol-specs.
+toZ : [16] -> Z q
+toZ x = fromInteger (toInteger x)
+
+cbdBits : [4]Bit -> [16]
+cbdBits [x0, x1, y0, y1] = if x < y then x + `q - y else x - y
+  where
+    x = zext [x0] + zext [x1] : [16]
+    y = zext [y0] + zext [y1] : [16]
+
+cbdSpec : [4]Bit -> Z q
+cbdSpec c = sum [ BitToZ (c @ j) | j <- [0, 1] ] - sum [ BitToZ (c @ (2 + j)) | j <- [0, 1] ]
+  where BitToZ bit = if bit then 1 else 0
+
+property cbdBitsOk buf = cbdMirror buf == map cbdBits (groupBy`{4} (SP::BytesToBits buf))
+property cbdCoeff c = toZ (cbdBits c) == cbdSpec c
+property cbdSpecOk buf = SS::SamplePolyCBD`{2} buf == map cbdSpec (groupBy`{4} (SP::BytesToBits buf))
+property cbdRange buf = all (\x -> x < `q) (cbdMirror buf)
+// Negative control for a1_sample_check.sh: false, must give a counterexample.
+property cbdCoeffNeg c = toZ (cbdBits c) == cbdSpec c + 1
+
+/* ---------------- sample_scalar link to FIPS 203 Algorithm 7 ---------------- */
+
+// Algorithm 7 steps 4-15 for one 3-byte squeeze C on state (j, a_hat), with
+// steps 6 and 7 written as in the cryptol-specs spec's `filter`. An entry Algorithm 7
+// has not written yet keeps the caller's value, as in the C.
+alg7Step : ([32], Poly16) -> [3]Byte -> ([32], Poly16)
+alg7Step (j, a) C =
+    if j < 256 then (j2, a2) else (j, a)  // step 4: while j < 256
+  where
+    [C0, C1, C2] = map zext`{12} C
+    d1 = C0 + 256 * (C1 % 16)                                          // step 6
+    d2 = (C1 / 16) + 16 * C2                                           // step 7
+    (j1, a1) = if d1 < `q then (j + 1, put a j (zext d1)) else (j, a)  // steps 8-11
+    (j2, a2) = if (d2 < `q) && (j1 < 256) then (j1 + 1, put a1 j1 (zext d2))
+               else (j1, a1)                                           // steps 12-15
+
+alg7From : {m} (fin m) => ([32], Poly16) -> [3 * m]Byte -> ([32], Poly16)
+alg7From s bytes = foldl alg7Step s (split bytes)
+
+// The C loop body is Algorithm 7's step, triple by triple (machine-checked
+// for every state and triple). OpenSSL stores only accepted candidates, so
+// the arrays agree everywhere, not just below j. sampleLoop is therefore
+// alg7From over the concatenated K blocks (a fold of folds; sampleIsAlg7
+// checks the whole statement by test, stepIsAlg7 proves the step).
+property stepIsAlg7 j a (t : [3]Byte) = tripleStep (j, a) t == alg7Step (j, a) t
+property sampleIsAlg7 r0 (blks : [K][168]Byte) = sampleLoop r0 blks == alg7From (0, r0) (join blks)
+
+// Range: every coefficient below the counter is < q. stepRange proves one
+// step keeps that invariant (okBelow 0 holds for any array), so after a
+// filled entry (counter 256) all coefficients are < q: the matrix is
+// reduced, as encrypt_cpa's and genkey's glue assume (entryRange tests it).
+okBelow : [32] -> Poly16 -> Bit
+okBelow j a = and [ (k >= j) || (x < `q) | x <- a | k <- [0 .. 255] ]
+property stepRange j a (t : [3]Byte) = ((j <= 256) && okBelow j a) ==> ((j' <= 256) && okBelow j' a')
+  where (j', a') = tripleStep (j, a) t
+property entryRange r0 (blks : [K][168]Byte) = fills blks ==> all (\x -> x < `q) (sampleLoop r0 blks).1
+
+// The cryptol-specs spec's SampleNTT is a lazy filter over an infinite stream, which
+// no solver unrolls; these are tests. When Algorithm 7 finishes inside a
+// prefix, the spec gives the same polynomial on any continuation.
+alg7Z : {m} (fin m) => [3 * m]Byte -> [256](Z q)
+alg7Z prefix = map toZ (alg7From (0, zero) prefix).1
+
+finishedIn : {m} (fin m) => [3 * m]Byte -> Bit
+finishedIn prefix = (alg7From (0, zero) prefix).0 == 256
+
+streamOk : {m} (fin m) => [3 * m]Byte -> [inf]Byte -> Bit
+streamOk prefix rest = finishedIn prefix ==> alg7Z prefix == SS::SampleNTTOnStream (prefix # rest)
+
+rejectAll : [inf]Byte
+rejectAll = repeat 0xff
+
+acceptAll : [inf]Byte
+acceptAll = repeat 0
+
+property streamRandom (p : [672]Byte) = streamOk p rejectAll
+// A quarter of the triples forced to reject, so many entries need all four
+// blocks or do not finish.
+property streamLowAccept (p : [672]Byte) (mask : [224][2]) =
+    streamOk (join [ if mk == 3 then [0xff, 0xff, 0xff] else t
+                   | t <- split`{224} p | mk <- mask ]) acceptAll
+property sampleLowAccept r0 (blks : [K][168]Byte) (mask : [224][2]) =
+    sampleIsAlg7 r0 (split (join [ if mk == 3 then [0xff, 0xff, 0xff] else t
+                                 | t <- split`{224} (join blks) | mk <- mask ]))
+
+// End to end on real SHAKE128 output: the C's contract for one matrix
+// entry equals the spec's SampleNTT whenever K blocks fill it.
+seedOk : [34]Byte -> Bit
+seedOk B = entryFills B ==> map toZ (entry zero B) == SS::SampleNTT B
+
+// A seed (found by a search) whose first three SHAKE128 blocks give
+// fewer than 256 accepted candidates, so the C squeezes a fourth block.
+seed4 : [34]Byte
+seed4 = zero # [0x00, 0x0d]
+
+property seedNeeds4 =
+    ~ fills (take`{3} (xofBlocks seed4) # [repeat 0xff]) /\ entryFills seed4
+    /\ blocksUsed (xofBlocks seed4) == 4 /\ seedOk seed4

@@ -1,0 +1,23 @@
+/*
+ * FIPS 203 section 7.2 states the encapsulation-key modulus check as
+ * ByteEncode12(ByteDecode12 b) == b. The decoder proofs use the equivalent
+ * per-field form decode12Valid (every 12-bit field < q); this module and the
+ * matching *_modcheck.saw prove the two are the same for every 384-byte b.
+ */
+module ModCheck where
+
+import Codec
+import SpecPrivate as Spec
+
+fipsCheck : [384][8] -> Bit
+fipsCheck b = Spec::ByteEncode12 (Spec::ByteDecode12 b) == b
+
+// The 12-bit round trip toBitVec12 . toZq12 as one bitvector function.
+rt12 : [12] -> [12]
+rt12 f = toBitVec12 (toZq12 f)
+
+// Checked by run.sh with :exhaust (4096 cases), admitted in the SAW script.
+property rtBv (f : [12]) = (rt12 f == f) == (f < 3329)
+
+rtBvHyps : [384][8] -> Bit
+rtBvHyps b = all rtBv (fields12 b)

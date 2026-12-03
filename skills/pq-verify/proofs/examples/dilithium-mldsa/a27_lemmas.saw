@@ -1,0 +1,48 @@
+// Mirror-level lemmas: scalar meaning of the reduce helpers and the rounding
+// functions, and the glue that lifts butterfly facts (mont.saw,
+// build/mulmont_*.saw) to whole ntt / invntt_tomont passes. See Lemmas.cry
+// for which lemma is cross, bv or glue. run.sh puts bin/cvc5 on PATH.
+
+enable_experimental;
+import "Layered.cry";
+import "Model.cry";
+import "Lemmas.cry";
+import "Rounding.cry";
+
+let step name tac t = do {
+    print (str_concat "== " name);
+    time (prove_print tac t);
+};
+
+step "constants" w4 {{ montInv * mont32 == 1 /\ zetasC == zetasSpec }};
+
+step "reduce32" cvc5 {{ \a -> reduce32Ok a }};
+step "caddq" cvc5 {{ \a -> caddqOk a }};
+step "freeze" cvc5 {{ \a -> freezeOk a }};
+step "add" cvc5 {{ \x y -> addOk x y }};
+step "sub" cvc5 {{ \x y -> subOk x y }};
+
+step "power2round" cvc5 {{ \a -> power2roundOk a }};
+step "decompose" cvc5 {{ \a -> decomposeOk a }};
+step "use_hint" cvc5 {{ \a h -> useHintOk a h }};
+step "make_hint" cvc5 {{ \w t -> makeHintOk w t }};
+
+// Glue at the Integer instance, every ring operation uninterpreted (yices;
+// z3 does not finish a single pass in 15 minutes).
+// Pass glue: the pass is unfolded, its butterflies' operations are not.
+let ops = ["mont", "toI", "addI", "subI", "mulI", "zetaI", "zetaNI"];
+let glue name t = step name (w4_unint_yices ops) t;
+// Whole-transform glue: the C-side passes stay uninterpreted too. (The
+// spec-side passes take the Ops record, and SAW cannot leave a higher-order
+// function uninterpreted; they unfold to uninterpreted ring operations.)
+let passes = concat ops ["nttLayer", "invLayer", "invScale", "nttModel", "invModel", "specI"];
+let glue_top name t = step name (w4_unint_yices passes) t;
+
+for (eval_list {{ [0 .. 7] : [8][3] }}) (\l -> glue "ntt pass" {{ \a -> nttLayerFromG toI ringI l a }});
+for (eval_list {{ [0 .. 7] : [8][3] }}) (\l -> glue "invntt pass" {{ \a -> invLayerFromG toI ringI l a }});
+glue "invntt scale" {{ \a -> invScaleFromG toI ringI fsI a }};
+step "ntt passes" (w4_unint_yices (concat ops ["nttLayer"])) {{ \a -> nttModelFromG toI ringI a }};
+step "invntt passes" (w4_unint_yices (concat ops ["invLayer", "invScale"])) {{ \a -> invModelFromG toI ringI fsI a }};
+glue_top "ntt final" {{ \a -> nttFromG toI ringI specI a }};
+glue_top "invntt final" {{ \a -> invFromG toI ringI fsI kmI specI a }};
+print "lemmas.saw: all lemmas proved";

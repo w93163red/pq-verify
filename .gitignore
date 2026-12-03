@@ -1,0 +1,9 @@
+# fetched by fetch/sources.py and fetch/refs.sh
+/sources/
+/refs/
+# build outputs and logs, rewritten by every run
+build/
+__pycache__/
+*.pyc
+run.out
+*.log

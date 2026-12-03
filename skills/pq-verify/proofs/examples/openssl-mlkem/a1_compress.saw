@@ -1,0 +1,40 @@
+// compress / decompress / scalar_compress / scalar_decompress against the
+// mirrors in Compress.cry, for d = 1, 5, 11 (message, d_v, d_u of
+// ML-KEM-1024). run.sh checks each mirror equals FIPS 203 Compress_d /
+// Decompress_d with `:exhaust` (Compress.cry: compress*OK, decompress*OK).
+
+import "Compress.cry";
+
+m <- llvm_load_module "build/ml_kem.bc";
+
+let scalar_ptr s = do {
+    p <- llvm_alloc (llvm_alias "struct.ossl_ml_kem_scalar_st");
+    llvm_points_to p (llvm_struct_value [llvm_term s]);
+    return p;
+};
+
+let elem_spec bits f = do {
+    x <- llvm_fresh_var "x" (llvm_int 16);
+    llvm_execute_func [llvm_term x, llvm_term {{ `bits : [32] }}];
+    llvm_return (llvm_term {{ f x `bits }});
+};
+
+let scalar_spec bits pre f = do {
+    s <- llvm_fresh_var "s" (llvm_array 256 (llvm_int 16));
+    llvm_precond {{ pre s }};
+    p <- scalar_ptr s;
+    llvm_execute_func [p, llvm_term {{ `bits : [32] }}];
+    llvm_points_to p (llvm_struct_value [llvm_term {{ map (\x -> f x `bits) s }}]);
+};
+
+let widths = [1, 5, 11];
+
+for widths (\d -> do {
+    print (str_concat "d = " (show d));
+    c  <- llvm_verify m "compress" [] false (elem_spec d {{ compressC }}) z3;
+    dc <- llvm_verify m "decompress" [] false (elem_spec d {{ decompressC }}) z3;
+    llvm_verify m "scalar_compress" [c] false
+        (scalar_spec d {{ \s -> all (\x -> x < 3329) s }} {{ compressC }}) (w4_unint_z3 ["compressC"]);
+    llvm_verify m "scalar_decompress" [dc] false
+        (scalar_spec d {{ \s -> all (\x -> x < 2 ^^ `d) s }} {{ decompressC }}) (w4_unint_z3 ["decompressC"]);
+});

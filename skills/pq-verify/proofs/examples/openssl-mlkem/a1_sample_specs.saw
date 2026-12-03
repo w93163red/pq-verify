@@ -1,0 +1,85 @@
+// Specs of the sampling functions, shared by a1_sample.saw (which proves
+// them) and a1_kpke.saw (which proves them again on its own module load),
+// so the text cannot drift. Needs a1_sample_setup.saw.
+
+let prf_spec = do {
+    out <- llvm_alloc (bytes 128);
+    b <- llvm_fresh_var "in" (bytes 33);
+    bp <- llvm_alloc_readonly (bytes 33);
+    llvm_points_to bp (llvm_term b);
+    ctx <- llvm_alloc ctx_t;
+    key <- key_with false [];
+    llvm_execute_func [out, llvm_term {{ 128 : [64] }}, bp, ctx, key];
+    llvm_points_to out (llvm_term {{ prf2 b }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake256 2 0 (b # zero) }});
+    ret1;
+};
+
+let cbd_spec = do {
+    out <- llvm_alloc scalar_t;
+    b <- llvm_fresh_var "in" (bytes 33);
+    bp <- llvm_alloc (bytes 33);
+    llvm_points_to bp (llvm_term b);
+    ctx <- llvm_alloc ctx_t;
+    key <- key_with false [];
+    llvm_execute_func [out, bp, ctx, key];
+    llvm_points_to out (scalar_val {{ cbdMirror (prf2 b) }});
+    llvm_points_to bp (llvm_term b);
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake256 2 0 (b # zero) }});
+    ret1;
+};
+
+// gencbd_vector(out, &counter, seed, 4, ctx, key): out[i] is the noise for
+// counter + i; counter ends at counter + 4. Its one caller passes cbd_2, and
+// clang -O1 drops that parameter and calls cbd_2 directly.
+let gencbd_spec = do {
+    out <- llvm_alloc (llvm_array 4 scalar_t);
+    c <- llvm_fresh_var "counter" i8;
+    cp <- llvm_alloc i8;
+    llvm_points_to cp (llvm_term c);
+    seed <- llvm_fresh_var "seed" (bytes 32);
+    sp <- llvm_alloc_readonly (bytes 32);
+    llvm_points_to sp (llvm_term seed);
+    ctx <- llvm_alloc ctx_t;
+    key <- key_with false [];
+    llvm_execute_func [out, cp, sp, llvm_term {{ 4 : [32] }}, ctx, key];
+    llvm_points_to_untyped out (llvm_term {{ [ noise seed (c + i) | i <- [0 .. 3] ] }});
+    llvm_points_to cp (llvm_term {{ c + 4 }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake256 2 0 (seed # [c + 3] # zero) }});
+    ret1;
+};
+
+// sample_scalar(out, ctx) on a context that has absorbed B. bounded: with
+// the precondition that the first K blocks fill the entry; without it the
+// proof must fail at squeeze K + 1 (run.sh checks this negative control).
+let sample_spec bounded = do {
+    out <- llvm_alloc scalar_t;
+    r0 <- llvm_fresh_var "r0" (llvm_array 256 i16);
+    llvm_points_to out (scalar_val r0);
+    (ctx, st, B) <- ctx_absorbed128;
+    if bounded then llvm_precond {{ entryFills B }} else return ();
+    llvm_execute_func [out, ctx];
+    llvm_points_to out (scalar_val {{ entry r0 B }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake128 2 (blocksUsed (xofBlocks B)) (ctxData st) }});
+    ret1;
+};
+
+// matrix_expand(ctx, key): key->m[4 i + j] = entry (rho || i || j), which
+// is FIPS 203's A_hat[j][i] (OpenSSL stores A_hat transposed).
+let expand_spec = do {
+    m0 <- llvm_fresh_var "m0" (llvm_array 16 (llvm_array 256 i16));
+    mp <- llvm_alloc (llvm_array 16 scalar_t);
+    llvm_points_to_untyped mp (llvm_term m0);
+    rho <- llvm_fresh_var "rho" (bytes 32);
+    rp <- llvm_alloc_readonly (bytes 32);
+    llvm_points_to rp (llvm_term rho);
+    llvm_precond {{ and [ entryFills (rho # [i, j]) | i <- [0 .. 3], j <- [0 .. 3] ] }};
+    ctx <- llvm_alloc ctx_t;
+    key <- key_with false [(6, rp), (9, mp)];
+    llvm_execute_func [ctx, key];
+    llvm_points_to_untyped mp (llvm_term {{ [ entry (m0 @ (4 * i + j)) (rho # [i, j])
+                                            | i <- [0 .. 3 : [8]], j <- [0 .. 3 : [8]] ] }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake128 2 (blocksUsed (xofBlocks (rho # [3, 3])))
+                                           (rho # [3, 3] # zero) }});
+    ret1;
+};

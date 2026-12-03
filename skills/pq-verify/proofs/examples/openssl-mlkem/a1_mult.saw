@@ -1,0 +1,105 @@
+// scalar_mult_generic, scalar_mult_add_generic and inner_product_generic
+// (rank 4) against FIPS 203 MultiplyNTTs and dotVecVec.
+//
+// For canonical inputs (every coefficient < 3329), with toSpec = map toZ16:
+//   toSpec (C scalar_mult_generic(a, b))         == MultiplyNTTs (toSpec a) (toSpec b)
+//   toSpec (C scalar_mult_add_generic(c; a, b))  == toSpec c + MultiplyNTTs (toSpec a) (toSpec b)
+//   toSpec (C inner_product_generic(as, bs, 4))  == dotVecVec (map toSpec as) (map toSpec bs)
+// and the output is canonical. C == mirror (MultMirror.cry) is proved here
+// with no precondition; mirror == spec is the glue below (Mult.cry). The
+// Z q instances of the carrier facts are checked by run.sh (Cryptol z3 and
+// `:exhaust gammaOkX`).
+
+import "Mirror.cry";
+import "MultMirror.cry";
+import "Mult.cry";
+
+enable_experimental;
+
+m <- llvm_load_module "build/ml_kem.bc";
+
+let scalar_t = llvm_alias "struct.ossl_ml_kem_scalar_st";
+let scalar_val v = llvm_struct_value [llvm_term v];
+let scalar_in name = do {
+    v <- llvm_fresh_var name (llvm_array 256 (llvm_int 16));
+    p <- llvm_alloc_readonly scalar_t;
+    llvm_points_to p (scalar_val v);
+    return (v, p);
+};
+
+// The same reduce override a1_ntt.saw uses: reduce equals its mirror on
+// every 32-bit input.
+print "step: C reduce == mirror";
+reduce_ov <- llvm_verify m "reduce" [] false (do {
+    x <- llvm_fresh_var "x" (llvm_int 32);
+    llvm_execute_func [llvm_term x];
+    llvm_return (llvm_term {{ reduce x }});
+}) z3;
+
+// mutants.sh switches this to bitwuzla, which finds counterexamples faster.
+let c_solver fns = w4_unint_z3 fns;
+
+print "step: C scalar_mult_generic == multM";
+mult_ov <- llvm_verify m "scalar_mult_generic" [reduce_ov] false (do {
+    (a, ap) <- scalar_in "a";
+    (b, bp) <- scalar_in "b";
+    out <- llvm_alloc scalar_t;
+    llvm_execute_func [out, ap, bp];
+    llvm_points_to out (scalar_val {{ multM a b }});
+}) (c_solver ["reduce"]);
+
+print "step: C scalar_mult_add_generic == multAddM";
+mult_add_ov <- llvm_verify m "scalar_mult_add_generic" [reduce_ov] false (do {
+    c <- llvm_fresh_var "c" (llvm_array 256 (llvm_int 16));
+    out <- llvm_alloc scalar_t;
+    llvm_points_to out (scalar_val c);
+    (a, ap) <- scalar_in "a";
+    (b, bp) <- scalar_in "b";
+    llvm_execute_func [out, ap, bp];
+    llvm_points_to out (scalar_val {{ multAddM c a b }});
+}) (c_solver ["reduce"]);
+
+let vec4_in name = do {
+    v <- llvm_fresh_var name (llvm_array 4 (llvm_array 256 (llvm_int 16)));
+    p <- llvm_alloc_readonly (llvm_array 4 scalar_t);
+    llvm_points_to p (llvm_array_value
+        [ scalar_val {{ v @ 0 }}, scalar_val {{ v @ 1 }}, scalar_val {{ v @ 2 }}, scalar_val {{ v @ 3 }} ]);
+    return (v, p);
+};
+
+print "step: C inner_product_generic (rank 4) == innerM";
+inner_ov <- llvm_verify m "inner_product_generic" [mult_ov, mult_add_ov] false (do {
+    (xs, xp) <- vec4_in "as";
+    (ys, yp) <- vec4_in "bs";
+    out <- llvm_alloc scalar_t;
+    llvm_execute_func [out, xp, yp, llvm_term {{ 4 : [32] }}];
+    llvm_points_to out (scalar_val {{ innerM xs ys }});
+}) (c_solver ["multM", "multAddM"]);
+
+print "step: bitvector-only lemmas (redBv, prodBnd)";
+time (prove_print z3 {{ redBv }});
+time (prove_print z3 {{ prodBnd }});
+
+// Glue at the Integer instance; every carrier function is uninterpreted.
+let I = ["toI16", "toI32", "addI", "mulI", "gammaI", "zeroI"];
+let glue fns = w4_unint_z3 (concat I fns);
+
+print "step: reduce glue (reduce uninterpreted)";
+time (prove_print (glue ["reduce"]) {{ redOkFromG toI16 toI32 ringIB }});
+
+print "step: pair glue (reduce, root16 uninterpreted)";
+time (prove_print (glue ["reduce", "root16"]) {{ multPairFromG toI16 toI32 ringIB }});
+time (prove_print (glue ["reduce", "root16"]) {{ multAddPairFromG toI16 toI32 ringIB }});
+
+print "step: array glue (pair functions uninterpreted)";
+time (prove_print (glue ["multLo", "multHi"]) {{ multFromG toI16 toI32 ringIB }});
+time (prove_print (glue ["multAddLo", "multAddHi"]) {{ multAddFromG toI16 toI32 ringIB }});
+
+print "step: inner product glue (multM, multAddM uninterpreted)";
+time (prove_print (glue ["multM", "multAddM"]) {{ innerFromG toI16 toI32 ringIB }});
+
+print "step: carrier spec == MultiplyNTTs / dotVecVec (pure Z q)";
+time (prove_print z3 {{ specMulOk }});
+time (prove_print z3 {{ specAccOk }});
+time (prove_print z3 {{ specInnerOk }});
+print "a1_mult.saw done";

@@ -1,0 +1,31 @@
+// Template proof: copy this file next to your harness and replace the
+// functions, the bridge and the solver. Print "step: <name>" before each
+// step so a mutant run can tell where a failure happened.
+import "Bridge.cry";
+m <- llvm_load_module "build/reduce.bc";
+
+let barrett_spec = do {
+    a <- llvm_fresh_var "a" (llvm_int 16);
+    llvm_execute_func [llvm_term a];
+    r <- llvm_fresh_var "r" (llvm_int 16);
+    llvm_return (llvm_term r);
+    llvm_postcond {{ reduceOk a r }};
+};
+
+// Arrays: the wrapper is proved with the leaf as an override, so the solver
+// sees one uninterpreted call per coefficient instead of 256 inlined bodies.
+let poly_spec = do {
+    p <- llvm_alloc (llvm_array 256 (llvm_int 16));
+    a <- llvm_fresh_var "a" (llvm_array 256 (llvm_int 16));
+    llvm_points_to p (llvm_term a);
+    llvm_execute_func [p];
+    r <- llvm_fresh_var "r" (llvm_array 256 (llvm_int 16));
+    llvm_points_to p (llvm_term r);
+    llvm_postcond {{ and [ reduceOk x y | x <- a | y <- r ] }};
+};
+
+print "step: barrett_reduce";
+ov <- llvm_verify m "barrett_reduce" [] false barrett_spec (w4_unint_z3 []);
+print "step: poly_reduce";
+llvm_verify m "poly_reduce" [ov] false poly_spec (w4_unint_z3 []);
+print "step: done";

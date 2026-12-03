@@ -1,0 +1,155 @@
+// packing.c pack_pk, unpack_pk, pack_sk, unpack_sk (ML-DSA-87) against FIPS
+// 204 pkEncode, pkDecode, skEncode, skDecode (Algorithms 22-25), composed
+// from the per-polynomial packers and decoders. Those are re-verified on this
+// module (packing.c + poly.c) with the same specs as a27_packing.saw and
+// a27_unpack.saw. The per-polynomial spec lemmas (t1Ok, etaOk, t0Ok,
+// t1UnOk, etaUnOk, t0UnOk) are proved by those two scripts; run.sh fails if
+// either fails, and this script admits them by name, so their text cannot
+// drift.
+
+enable_experimental;
+import "Packing.cry";
+import "a27_unpack.cry";
+import "a27_unpack_keys.cry";
+import Spec87 as Spec;
+
+m <- llvm_load_module "build/a27h/hint.bc";
+let fn name = str_concat "pqcrystals_dilithium5_ref_" name;
+let step name tac t = do { print (str_concat "== " name); time (prove_print tac t); };
+let bytes n = llvm_array n (llvm_int 8);
+let poly = llvm_array 256 (llvm_int 32);
+
+let pack_ov name nbytes lo hi mirror = do {
+    print (str_concat "== " name);
+    llvm_verify m (fn name) [] false (do {
+        a <- llvm_fresh_var "a" poly;
+        pa <- llvm_alloc_readonly (llvm_alias "struct.poly");
+        llvm_points_to pa (llvm_struct_value [llvm_term a]);
+        llvm_precond {{ inRange lo hi a }};
+        r <- llvm_alloc (bytes nbytes);
+        llvm_execute_func [r, pa];
+        llvm_points_to r (llvm_term {{ mirror a }});
+    }) z3;
+};
+let unpack_ov name nbytes mirror = do {
+    print (str_concat "== " name);
+    llvm_verify m (fn name) [] false (do {
+        v <- llvm_fresh_var "a" (bytes nbytes);
+        pa <- llvm_alloc_readonly (bytes nbytes);
+        llvm_points_to pa (llvm_term v);
+        r <- llvm_alloc (llvm_alias "struct.poly");
+        llvm_execute_func [r, pa];
+        llvm_points_to r (llvm_struct_value [llvm_term {{ mirror v }}]);
+    }) z3;
+};
+
+t1_pack <- pack_ov "polyt1_pack" 320 {{ 0 : [32] }} {{ 1023 : [32] }} {{ simpleMirror`{10} }};
+eta_pack <- pack_ov "polyeta_pack" 96 {{ -2 : [32] }} {{ 2 : [32] }} {{ bitMirror`{3} 2 }};
+t0_pack <- pack_ov "polyt0_pack" 416 {{ -4095 : [32] }} {{ 4096 : [32] }} {{ bitMirror`{13} 4096 }};
+t1_unpack <- unpack_ov "polyt1_unpack" 320 {{ simpleUnMirror`{10} }};
+eta_unpack <- unpack_ov "polyeta_unpack" 96 {{ bitUnMirror`{3} 2 }};
+t0_unpack <- unpack_ov "polyt0_unpack" 416 {{ bitUnMirror`{13} 4096 }};
+
+let fresh_ro name ty = do {
+    x <- llvm_fresh_var name ty;
+    p <- llvm_alloc_readonly ty;
+    llvm_points_to p (llvm_term x);
+    return (x, p);
+};
+
+print "== pack_pk";
+time (llvm_verify m (fn "pack_pk") [t1_pack] false (do {
+    (rho, prho) <- fresh_ro "rho" (bytes 32);
+    (t1, pt1) <- fresh_ro "t1" (llvm_array 8 poly);
+    llvm_precond {{ all (inRange 0 1023) t1 }};
+    pk <- llvm_alloc (bytes 2592);
+    llvm_execute_func [pk, prho, pt1];
+    llvm_points_to pk (llvm_term {{ pkMirror rho t1 }});
+}) z3);
+
+print "== unpack_pk";
+time (llvm_verify m (fn "unpack_pk") [t1_unpack] false (do {
+    rho <- llvm_alloc (bytes 32);
+    t1 <- llvm_alloc (llvm_array 8 poly);
+    (pk, ppk) <- fresh_ro "pk" (bytes 2592);
+    llvm_execute_func [rho, t1, ppk];
+    llvm_points_to rho (llvm_term {{ (pkUnMirror pk).0 }});
+    llvm_points_to t1 (llvm_term {{ (pkUnMirror pk).1 }});
+}) z3);
+
+print "== pack_sk";
+time (llvm_verify m (fn "pack_sk") [eta_pack, t0_pack] false (do {
+    (rho, prho) <- fresh_ro "rho" (bytes 32);
+    (tr, ptr) <- fresh_ro "tr" (bytes 64);
+    (key, pkey) <- fresh_ro "key" (bytes 32);
+    (t0, pt0) <- fresh_ro "t0" (llvm_array 8 poly);
+    (s1, ps1) <- fresh_ro "s1" (llvm_array 7 poly);
+    (s2, ps2) <- fresh_ro "s2" (llvm_array 8 poly);
+    llvm_precond {{ all (inRange (-4095) 4096) t0 /\ all (inRange (-2) 2) s1 /\ all (inRange (-2) 2) s2 }};
+    sk <- llvm_alloc (bytes 4896);
+    llvm_execute_func [sk, prho, ptr, pkey, pt0, ps1, ps2];
+    llvm_points_to sk (llvm_term {{ skMirror rho key tr s1 s2 t0 }});
+}) z3);
+
+print "== unpack_sk";
+time (llvm_verify m (fn "unpack_sk") [eta_unpack, t0_unpack] false (do {
+    rho <- llvm_alloc (bytes 32);
+    tr <- llvm_alloc (bytes 64);
+    key <- llvm_alloc (bytes 32);
+    t0 <- llvm_alloc (llvm_array 8 poly);
+    s1 <- llvm_alloc (llvm_array 7 poly);
+    s2 <- llvm_alloc (llvm_array 8 poly);
+    (sk, psk) <- fresh_ro "sk" (bytes 4896);
+    llvm_execute_func [rho, tr, key, t0, s1, s2, psk];
+    let d = {{ skUnMirror sk }};
+    llvm_points_to rho (llvm_term {{ d.0 }});
+    llvm_points_to key (llvm_term {{ d.1 }});
+    llvm_points_to tr (llvm_term {{ d.2 }});
+    llvm_points_to s1 (llvm_term {{ d.3 }});
+    llvm_points_to s2 (llvm_term {{ d.4 }});
+    llvm_points_to t0 (llvm_term {{ d.5 }});
+}) z3);
+
+let by name = admit (str_concat "proved in " name);
+t1_ok <- step "t1Ok" (by "a27_packing.saw, step polyt1_pack spec") {{ \a -> t1Ok a }};
+eta_ok <- step "etaOk" (by "a27_packing.saw, step polyeta_pack spec") {{ \a -> etaOk a }};
+t0_ok <- step "t0Ok" (by "a27_packing.saw, step polyt0_pack spec") {{ \a -> t0Ok a }};
+t1_un <- step "t1UnOk" (by "a27_unpack.saw, step polyt1_unpack spec") {{ \v -> t1UnOk v }};
+eta_un <- step "etaUnOk" (by "a27_unpack.saw, step polyeta_unpack spec") {{ \v -> etaUnOk v }};
+t0_un <- step "t0UnOk" (by "a27_unpack.saw, step polyt0_unpack spec") {{ \v -> t0UnOk v }};
+
+let k8 = eval_list {{ [0 .. 7] : [8][8] }};
+let l7 = eval_list {{ [0 .. 6] : [7][8] }};
+let opaque = w4_unint_yices ["SimpleBitPack", "BitPack", "SimpleBitUnpack", "BitUnpack",
+                             "simpleMirror", "bitMirror", "simpleUnMirror", "bitUnMirror", "sints"];
+
+step "pack_pk spec" (do {
+    rho <- goal_intro "rho";
+    t1 <- goal_intro "t1";
+    for k8 (\i -> goal_insert_and_specialize t1_ok [{{ t1 @ i }}]);
+    opaque;
+}) {{ \rho t1 -> pkOk rho t1 }};
+
+step "unpack_pk spec" (do {
+    pk <- goal_intro "pk";
+    for k8 (\i -> goal_insert_and_specialize t1_un [{{ split`{8} (drop`{32} pk) @ i }}]);
+    opaque;
+}) {{ \pk -> pkUnOk pk }};
+
+step "pack_sk spec" (do {
+    rho <- goal_intro "rho"; key <- goal_intro "key"; tr <- goal_intro "tr";
+    s1 <- goal_intro "s1"; s2 <- goal_intro "s2"; t0 <- goal_intro "t0";
+    for l7 (\i -> goal_insert_and_specialize eta_ok [{{ s1 @ i }}]);
+    for k8 (\i -> goal_insert_and_specialize eta_ok [{{ s2 @ i }}]);
+    for k8 (\i -> goal_insert_and_specialize t0_ok [{{ t0 @ i }}]);
+    opaque;
+}) {{ \rho key tr s1 s2 t0 -> skOk rho key tr s1 s2 t0 }};
+
+step "unpack_sk spec" (do {
+    sk <- goal_intro "sk";
+    for l7 (\i -> goal_insert_and_specialize eta_un [{{ skS1Bytes sk @ i }}]);
+    for k8 (\i -> goal_insert_and_specialize eta_un [{{ skS2Bytes sk @ i }}]);
+    for k8 (\i -> goal_insert_and_specialize t0_un [{{ skT0Bytes sk @ i }}]);
+    opaque;
+}) {{ \sk -> skUnOk sk }};
+print "unpack_keys.saw: pk and sk coders proved";

@@ -1,0 +1,286 @@
+// Setup for the sampling proofs (a27_sample*.saw): the module, types, and
+// the TRUSTED overrides for fips202.c's incremental SHAKE128 / SHAKE256 API.
+// Nothing in this file is proved.
+//
+// Ghost model of one keccak_state (the C uses one at a time): for each of
+// SHAKE128 and SHAKE256, `n` counts the bytes absorbed (plus 1000 once
+// finalized), `in` holds the bytes absorbed so far (zero padded), `k`
+// counts the blocks squeezed. Every override states the `n` (and `k`) it
+// expects as a literal, so a call out of order (absorb after finalize,
+// nonce before seed, squeeze before finalize) matches no override and the
+// proof fails. A squeeze of block k returns block k of xof128 / xof256 /
+// xof256c of `in`; those stay uninterpreted in every proof, so the proofs
+// hold for any byte stream. No override exists past block K128 / K256 /
+// K256c - 1: a feasible path that squeezes further fails the proof.
+
+import "a27_sample.cry";
+
+m <- llvm_load_module "build/a27s/sample.bc";
+
+let fn name = str_concat "pqcrystals_dilithium5_ref_" name;
+let fips name = str_concat "pqcrystals_dilithium_fips202_ref_" name;
+let i8 = llvm_int 8;
+let i16 = llvm_int 16;
+let i32 = llvm_int 32;
+let i64 = llvm_int 64;
+let bytes n = llvm_array n i8;
+let st_t = llvm_alias "struct.keccak_state";
+let poly_t = llvm_alias "struct.poly";
+let poly_val p = llvm_struct_value [llvm_term p];
+
+x128_n <- declare_ghost_state "a27_x128_n";
+x128_in <- declare_ghost_state "a27_x128_in";
+x128_k <- declare_ghost_state "a27_x128_k";
+x256_n <- declare_ghost_state "a27_x256_n";
+x256_in <- declare_ghost_state "a27_x256_in";
+x256_k <- declare_ghost_state "a27_x256_k";
+
+let fresh_ro name n = do {
+    x <- llvm_fresh_var name (bytes n);
+    p <- llvm_alloc_readonly (bytes n);
+    llvm_points_to p (llvm_term x);
+    return (x, p);
+};
+
+// --- SHAKE128 (G of FIPS 204 Section 3.7): init, absorb 32 + 2, finalize.
+sh128_init <- llvm_unsafe_assume_spec m (fips "shake128_init") (do {
+    st <- llvm_alloc st_t;
+    llvm_execute_func [st];
+    llvm_ghost_value x128_n {{ 0 : [64] }};
+    llvm_ghost_value x128_in {{ zero : [34][8] }};
+    llvm_ghost_value x128_k {{ 0 : [64] }};
+});
+sh128_abs32 <- llvm_unsafe_assume_spec m (fips "shake128_absorb") (do {
+    llvm_ghost_value x128_n {{ 0 : [64] }};
+    st <- llvm_alloc st_t;
+    (b, bp) <- fresh_ro "in" 32;
+    llvm_execute_func [st, bp, llvm_term {{ 32 : [64] }}];
+    llvm_ghost_value x128_n {{ 32 : [64] }};
+    llvm_ghost_value x128_in {{ b # (zero : [2][8]) }};
+});
+sh128_abs2 <- llvm_unsafe_assume_spec m (fips "shake128_absorb") (do {
+    llvm_ghost_value x128_n {{ 32 : [64] }};
+    old <- llvm_fresh_var "old" (bytes 34);
+    llvm_ghost_value x128_in old;
+    st <- llvm_alloc st_t;
+    (b, bp) <- fresh_ro "in" 2;
+    llvm_execute_func [st, bp, llvm_term {{ 2 : [64] }}];
+    llvm_ghost_value x128_n {{ 34 : [64] }};
+    llvm_ghost_value x128_in {{ take`{32} old # b }};
+});
+sh128_fin <- llvm_unsafe_assume_spec m (fips "shake128_finalize") (do {
+    llvm_ghost_value x128_n {{ 34 : [64] }};
+    st <- llvm_alloc st_t;
+    llvm_execute_func [st];
+    llvm_ghost_value x128_n {{ 1034 : [64] }};
+});
+// Squeeze nb blocks starting at block k0 (poly_uniform: 5 at 0, then 1 at 5).
+let sq128_spec k0 nb nbytes slice = do {
+    llvm_ghost_value x128_n {{ 1034 : [64] }};
+    llvm_ghost_value x128_k k0;
+    inp <- llvm_fresh_var "xin" (bytes 34);
+    llvm_ghost_value x128_in inp;
+    out <- llvm_alloc (bytes nbytes);
+    st <- llvm_alloc st_t;
+    llvm_execute_func [out, llvm_term nb, st];
+    llvm_points_to out (llvm_term {{ slice (xof128 inp) }});
+    llvm_ghost_value x128_n {{ 1034 : [64] }};
+    llvm_ghost_value x128_in inp;
+    llvm_ghost_value x128_k {{ k0 + nb }};
+};
+sh128_sq0 <- llvm_unsafe_assume_spec m (fips "shake128_squeezeblocks")
+    (sq128_spec {{ 0 : [64] }} {{ 5 : [64] }} 840 {{ \(x : [K128][168][8]) -> join (take`{5} x) }});
+sh128_sq5 <- llvm_unsafe_assume_spec m (fips "shake128_squeezeblocks")
+    (sq128_spec {{ 5 : [64] }} {{ 1 : [64] }} 168 {{ \(x : [K128][168][8]) -> x @ 5 }});
+let xof128_ovs = [sh128_init, sh128_abs32, sh128_abs2, sh128_fin, sh128_sq0, sh128_sq5];
+
+// --- SHAKE256 (H of FIPS 204 Section 3.7): init, absorb 64 (+ 2), finalize.
+sh256_init <- llvm_unsafe_assume_spec m (fips "shake256_init") (do {
+    st <- llvm_alloc st_t;
+    llvm_execute_func [st];
+    llvm_ghost_value x256_n {{ 0 : [64] }};
+    llvm_ghost_value x256_in {{ zero : [66][8] }};
+    llvm_ghost_value x256_k {{ 0 : [64] }};
+});
+sh256_abs64 <- llvm_unsafe_assume_spec m (fips "shake256_absorb") (do {
+    llvm_ghost_value x256_n {{ 0 : [64] }};
+    st <- llvm_alloc st_t;
+    (b, bp) <- fresh_ro "in" 64;
+    llvm_execute_func [st, bp, llvm_term {{ 64 : [64] }}];
+    llvm_ghost_value x256_n {{ 64 : [64] }};
+    llvm_ghost_value x256_in {{ b # (zero : [2][8]) }};
+});
+sh256_abs2 <- llvm_unsafe_assume_spec m (fips "shake256_absorb") (do {
+    llvm_ghost_value x256_n {{ 64 : [64] }};
+    old <- llvm_fresh_var "old" (bytes 66);
+    llvm_ghost_value x256_in old;
+    st <- llvm_alloc st_t;
+    (b, bp) <- fresh_ro "in" 2;
+    llvm_execute_func [st, bp, llvm_term {{ 2 : [64] }}];
+    llvm_ghost_value x256_n {{ 66 : [64] }};
+    llvm_ghost_value x256_in {{ take`{64} old # b }};
+});
+let sh256_fin_spec n = do {
+    llvm_ghost_value x256_n n;
+    st <- llvm_alloc st_t;
+    llvm_execute_func [st];
+    llvm_ghost_value x256_n {{ n + 1000 }};
+};
+sh256_fin66 <- llvm_unsafe_assume_spec m (fips "shake256_finalize") (sh256_fin_spec {{ 66 : [64] }});
+sh256_fin64 <- llvm_unsafe_assume_spec m (fips "shake256_finalize") (sh256_fin_spec {{ 64 : [64] }});
+// After 66 absorbed bytes (seed || nonce): xof256.
+let sq256_spec k0 nb nbytes slice = do {
+    llvm_ghost_value x256_n {{ 1066 : [64] }};
+    llvm_ghost_value x256_k k0;
+    inp <- llvm_fresh_var "xin" (bytes 66);
+    llvm_ghost_value x256_in inp;
+    out <- llvm_alloc (bytes nbytes);
+    st <- llvm_alloc st_t;
+    llvm_execute_func [out, llvm_term nb, st];
+    llvm_points_to out (llvm_term {{ slice (xof256 inp) }});
+    llvm_ghost_value x256_n {{ 1066 : [64] }};
+    llvm_ghost_value x256_in inp;
+    llvm_ghost_value x256_k {{ k0 + nb }};
+};
+sh256_sq0 <- llvm_unsafe_assume_spec m (fips "shake256_squeezeblocks")
+    (sq256_spec {{ 0 : [64] }} {{ 1 : [64] }} 136 {{ \(x : [5][136][8]) -> x @ 0 }});
+sh256_sq1 <- llvm_unsafe_assume_spec m (fips "shake256_squeezeblocks")
+    (sq256_spec {{ 1 : [64] }} {{ 1 : [64] }} 136 {{ \(x : [5][136][8]) -> x @ 1 }});
+sh256_sq5 <- llvm_unsafe_assume_spec m (fips "shake256_squeezeblocks")
+    (sq256_spec {{ 0 : [64] }} {{ 5 : [64] }} 680 {{ \(x : [5][136][8]) -> join x }});
+let xof256_ovs = [sh256_init, sh256_abs64, sh256_abs2, sh256_fin66, sh256_fin64];
+// After 64 absorbed bytes (poly_challenge's c~). The stream is a ghost,
+// x256c_out, that the caller's spec binds to plain variables, keyed by the
+// ghost x256c_key: TRUSTED, x256c_out is xof256c of x256c_key (the first two
+// blocks of H(key)). A squeeze applies only when the absorbed bytes equal
+// the key (a proof obligation), and returns block k of the stream. Keeping
+// the stream as plain variables lets path satisfiability checking decide
+// the rejection branches from the caller's precondition.
+x256c_out <- declare_ghost_state "a27_x256c_out";
+x256c_key <- declare_ghost_state "a27_x256c_key";
+let sq256c_spec k0 slice = do {
+    llvm_ghost_value x256_n {{ 1064 : [64] }};
+    llvm_ghost_value x256_k k0;
+    inp <- llvm_fresh_var "xin" (bytes 66);
+    llvm_ghost_value x256_in inp;
+    llvm_ghost_value x256c_key inp;
+    blks <- llvm_fresh_var "blks" (llvm_array 2 (bytes 136));
+    llvm_ghost_value x256c_out blks;
+    out <- llvm_alloc (bytes 136);
+    st <- llvm_alloc st_t;
+    llvm_execute_func [out, llvm_term {{ 1 : [64] }}, st];
+    llvm_points_to out (llvm_term {{ slice blks }});
+    llvm_ghost_value x256_n {{ 1064 : [64] }};
+    llvm_ghost_value x256_in inp;
+    llvm_ghost_value x256_k {{ k0 + 1 }};
+    llvm_ghost_value x256c_key inp;
+    llvm_ghost_value x256c_out blks;
+};
+sh256c_sq0 <- llvm_unsafe_assume_spec m (fips "shake256_squeezeblocks")
+    (sq256c_spec {{ 0 : [64] }} {{ \(x : Blk256c) -> x @ 0 }});
+sh256c_sq1 <- llvm_unsafe_assume_spec m (fips "shake256_squeezeblocks")
+    (sq256c_spec {{ 1 : [64] }} {{ \(x : Blk256c) -> x @ 1 }});
+
+// --- ASSUMED (not proved): rej_uniform and rej_eta at the buffer lengths
+// poly_uniform (840, 168) and poly_uniform_eta (136) pass equal their
+// mirrors rejUniAt / rejEtaAt. a27_sample.saw proves the same contract for
+// short buffers (every loop path) and runs the full lengths on concrete
+// buffers; SAW does not finish the full-length symbolic loops.
+// The case proofs fix the first call's count c1 (a literal), so that the
+// second call's pointer coeffs + c1 has a concrete offset. Each override
+// below is the assumed contract restricted by an extra precondition.
+let idx_upto n = eval_list {{ take`{n} ([0 .. 255] : [256][16]) }};
+
+// rej_*(coeffs, 256, buf, nbytes) when it returns c1: the first c1 entries.
+let rej_first fname nbytes count out c1 = llvm_unsafe_assume_spec m fname (do {
+    rp <- llvm_alloc (llvm_array 256 i32);
+    (b, bp) <- fresh_ro "buf" nbytes;
+    llvm_precond {{ count 256 b == `c1 }};
+    llvm_execute_func [rp, llvm_term {{ 256 : [32] }}, bp, llvm_term {{ `nbytes : [32] }}];
+    let outs = eval_list {{ take`{c1} (out 256 b) }};
+    for (idx_upto c1) (\i ->
+        llvm_points_to (llvm_elem rp (eval_int i)) (llvm_term (nth outs (eval_int i))));
+    llvm_return (llvm_term {{ `c1 : [32] }});
+});
+// rej_*(coeffs + c1, 256 - c1, buf, nbytes) when it fills all 256 - c1.
+let rej_second fname nbytes count out c1 = llvm_unsafe_assume_spec m fname (do {
+    rp <- llvm_alloc (llvm_array (eval_int {{ 256 - `c1 : [16] }}) i32);
+    (b, bp) <- fresh_ro "buf" nbytes;
+    let len = {{ 256 - `c1 : [32] }};
+    llvm_precond {{ count len b == len }};
+    llvm_execute_func [rp, llvm_term len, bp, llvm_term {{ `nbytes : [32] }}];
+    llvm_points_to rp (llvm_term {{ take`{256 - c1} (out len b) }});
+    llvm_return (llvm_term len);
+});
+// The same call for the negative controls: any count, entries below it.
+let rej_second_any fname nbytes count out c1 = llvm_unsafe_assume_spec m fname (do {
+    rp <- llvm_alloc (llvm_array (eval_int {{ 256 - `c1 : [16] }}) i32);
+    (b, bp) <- fresh_ro "buf" nbytes;
+    let len = {{ 256 - `c1 : [32] }};
+    llvm_execute_func [rp, llvm_term len, bp, llvm_term {{ `nbytes : [32] }}];
+    let c = {{ count len b }};
+    let outs = eval_list {{ take`{256 - c1} (out len b) }};
+    let conds = eval_list {{ [ (k : [32]) < c | k <- take`{256 - c1} [0 .. 255] ] }};
+    for (idx_upto (eval_int {{ 256 - `c1 : [16] }})) (\i ->
+        llvm_conditional_points_to (nth conds (eval_int i)) (llvm_elem rp (eval_int i)) (llvm_term (nth outs (eval_int i))));
+    llvm_postcond {{ c <= len }};
+    llvm_return (llvm_term c);
+});
+
+let s128_spec = do {
+    st <- llvm_alloc st_t;
+    (seed, sp) <- fresh_ro "seed" 32;
+    nonce <- llvm_fresh_var "nonce" i16;
+    llvm_execute_func [st, sp, llvm_term nonce];
+    llvm_ghost_value x128_n {{ 1034 : [64] }};
+    llvm_ghost_value x128_in {{ seed # le16 nonce }};
+    llvm_ghost_value x128_k {{ 0 : [64] }};
+};
+let s256_spec = do {
+    st <- llvm_alloc st_t;
+    (seed, sp) <- fresh_ro "seed" 64;
+    nonce <- llvm_fresh_var "nonce" i16;
+    llvm_execute_func [st, sp, llvm_term nonce];
+    llvm_ghost_value x256_n {{ 1066 : [64] }};
+    llvm_ghost_value x256_in {{ seed # le16 nonce }};
+    llvm_ghost_value x256_k {{ 0 : [64] }};
+};
+
+// poly_uniform(a, seed, nonce) and poly_uniform_eta(a, seed, nonce). The
+// case form (c1 a literal) is what a27_sample_cases.saw proves. The general
+// form is what the wrappers use: the entry when the stream fills it (the
+// union of the cases), any value otherwise (a fresh output). It has no
+// precondition: SAW stalls (past 8 GB) checking an override precondition
+// that mentions the XOF stream.
+let uni_spec case c1 = do {
+    a <- llvm_alloc poly_t;
+    (seed, sp) <- fresh_ro "seed" 32;
+    nonce <- llvm_fresh_var "nonce" i16;
+    let blks = {{ xof128 (seed # le16 nonce) }};
+    if case then do {
+        llvm_precond {{ uniC1 blks == `c1 }};
+        llvm_precond {{ uniFillsAt `c1 blks }};
+    } else return ();
+    llvm_execute_func [a, sp, llvm_term nonce];
+    if case then llvm_points_to a (poly_val {{ uniEntryAt `c1 blks }})
+    else do {
+        u <- llvm_fresh_var "unfilled" (llvm_array 256 i32);
+        llvm_points_to a (poly_val {{ if uniFills blks then uniEntry blks else u }});
+    };
+};
+let eta_spec case c1 = do {
+    a <- llvm_alloc poly_t;
+    (seed, sp) <- fresh_ro "seed" 64;
+    nonce <- llvm_fresh_var "nonce" i16;
+    let blks = {{ etaBlocks (seed # le16 nonce) }};
+    if case then do {
+        llvm_precond {{ etaC1 blks == `c1 }};
+        llvm_precond {{ etaFillsAt `c1 blks }};
+    } else return ();
+    llvm_execute_func [a, sp, llvm_term nonce];
+    if case then llvm_points_to a (poly_val {{ etaEntryAt `c1 blks }})
+    else do {
+        u <- llvm_fresh_var "unfilled" (llvm_array 256 i32);
+        llvm_points_to a (poly_val {{ if etaFills blks then etaEntry blks else u }});
+    };
+};

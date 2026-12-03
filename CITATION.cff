@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use pq-verify in your work, please cite it as below."
+title: "pq-verify: An Agent Skill for Checking Post-Quantum Implementations Against the NIST Standards"
+authors:
+  - family-names: Wang
+    given-names: Lingxiang
+    alias: w93163red
+  - family-names: Liu
+    given-names: Yi
+    alias: sumleo
+  - family-names: Zhang
+    given-names: Ying
+    alias: NEUZhangy
+date-released: 2026-12-05
+license: Apache-2.0
+repository-code: "https://github.com/w93163red/pq-verify"
+url: "https://github.com/w93163red/pq-verify"
+type: software

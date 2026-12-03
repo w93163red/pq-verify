@@ -1,0 +1,34 @@
+// Case proofs of poly_uniform and poly_uniform_eta (a27_sample.saw uses
+// their union as the general contract). A driver file written by run.sh
+// binds case_uni (true: poly_uniform, false: poly_uniform_eta) and
+// case_list (values of c1, the first rej_* call's count), then includes
+// this file. Each case fixes c1 by precondition, so the second call's
+// pointer coeffs + c1 has a concrete offset and every index is concrete.
+// The rej_* calls use the ASSUMED full-length contracts (a27_sample_setup.saw).
+
+enable_experimental;
+include "a27_sample_setup.saw";
+
+// The solver line is separate so mutants.sh can switch it.
+let case_solver fns = w4_unint_yices fns;
+
+s128 <- llvm_verify m (fn "dilithium_shake128_stream_init") [sh128_init, sh128_abs32, sh128_abs2, sh128_fin] false s128_spec (case_solver []);
+s256 <- llvm_verify m (fn "dilithium_shake256_stream_init") [sh256_init, sh256_abs64, sh256_abs2, sh256_fin66] false s256_spec (case_solver []);
+
+let uni_case c1 = do {
+    print (str_concat "== uni case " (show c1));
+    f <- rej_first "rej_uniform" 840 {{ uniCount840 }} {{ uniOut840 }} c1;
+    s <- rej_second "rej_uniform" 168 {{ uniCount168 }} {{ uniOut168 }} c1;
+    llvm_verify m (fn "poly_uniform") [s128, sh128_sq0, sh128_sq5, f, s] false (uni_spec true c1)
+        (case_solver ["xof128", "uniCount840", "uniOut840", "uniCount168", "uniOut168"]);
+};
+let eta_case c1 = do {
+    print (str_concat "== eta case " (show c1));
+    f <- rej_first "rej_eta" 136 {{ etaCount136 }} {{ etaOut136 }} c1;
+    s <- rej_second "rej_eta" 136 {{ etaCount136 }} {{ etaOut136 }} c1;
+    llvm_verify m (fn "poly_uniform_eta") [s256, sh256_sq0, sh256_sq1, f, s] false (eta_spec true c1)
+        (case_solver ["xof256", "etaCount136", "etaOut136"]);
+};
+
+for case_list (\c1 -> if case_uni then uni_case c1 else eta_case c1);
+print (str_concat "cases.saw: all cases proved, " (str_concat (if case_uni then "uni " else "eta ") (show (length case_list))));

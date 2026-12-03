@@ -1,0 +1,89 @@
+/*
+ * poly.c's decoders (polyt1_unpack, polyeta_unpack, polyt0_unpack,
+ * polyz_unpack) against FIPS 204 SimpleBitUnpack / BitUnpack (Algorithms 18,
+ * 19; cryptol-specs Specification.cry), ML-DSA-87 widths. ref/ has no polyw1_unpack.
+ * Every statement holds for every input byte string, malformed or not.
+ */
+module a27_unpack where
+
+import Spec87 as Spec
+import Packing
+
+// The 256 c-bit fields of a byte string, least significant bit first: the
+// inverse of Packing::packLE.
+unpackLE : {c} (fin c, c >= 1) => [32 * c][8] -> [256][c]
+unpackLE v = [reverse f | f <- chunks v]
+
+// The c-bit chunks the spec's split (BytesToBits v) produces.
+chunks : {c} (fin c, c >= 1) => [32 * c][8] -> [256][c]
+chunks v = split`{256} (join [reverse b | b <- v])
+
+// What the C stores: the field (SimpleBitUnpack), or b - field (BitUnpack).
+simpleUnMirror : {c} (fin c, c >= 1, c <= 32) => [32 * c][8] -> [256][32]
+simpleUnMirror v = [zext f | f <- unpackLE`{c} v]
+
+bitUnMirror : {c} (fin c, c >= 1, c <= 32) => [32] -> [32 * c][8] -> [256][32]
+bitUnMirror b v = [b - zext f | f <- unpackLE`{c} v]
+
+/* Lemmas (a27_unpack.saw). */
+
+// z3: BytesToBits lists each byte's bits, least significant first.
+bytesBitsOk : {n} (fin n, n >= 1) => [n][8] -> Bit
+bytesBitsOk v = Spec::BytesToBits v == join [reverse b | b <- v]
+
+// BitsToInteger reads its bits least significant first.
+bitsIntOk : {c} (fin c, c >= 1) => [c] -> Bit
+bitsIntOk y = Spec::BitsToInteger`{c} y == uintN (reverse y)
+
+// cvc5: a c-bit field, zero-extended, has the same Integer value.
+lowUnOk : {c} (fin c, c >= 1, c <= 31) => [c] -> Bit
+lowUnOk f = sint32 (zext f) == uintN f
+
+// cvc5: b - field in int32 is b - field as Integers (no wrap for c <= 30).
+diffUnOk : {c} (fin c, c >= 1, c <= 30) => [32] -> [c] -> Bit
+diffUnOk b f = inR 0 (2^^20) b ==> sint32 (b - zext f) == toSignedInteger b - uintN f
+
+/* The four statements: C output (= mirror, a27_unpack.saw) is the spec's,
+ * as Integers, on every input. */
+
+// pkDecode: SimpleBitUnpack`{2^10 - 1} on t1.
+t1UnOk : [320][8] -> Bit
+t1UnOk v = sints (simpleUnMirror`{10} v) == Spec::SimpleBitUnpack`{1023} v
+
+// skDecode: BitUnpack`{eta, eta} on s1, s2.
+etaUnOk : [96][8] -> Bit
+etaUnOk v = sints (bitUnMirror`{3} 2 v) == Spec::BitUnpack`{2, 2} v
+
+// skDecode: BitUnpack`{2^12 - 1, 2^12} on t0.
+t0UnOk : [416][8] -> Bit
+t0UnOk v = sints (bitUnMirror`{13} 4096 v) == Spec::BitUnpack`{4095, 4096} v
+
+// sigDecode: BitUnpack`{gamma1 - 1, gamma1} on z.
+zUnOk : [640][8] -> Bit
+zUnOk v = sints (bitUnMirror`{20} (2^^19) v) == Spec::BitUnpack`{2^^19 - 1, 2^^19} v
+
+/* Output ranges on every input. t1, t0 and z decode exactly onto the range
+ * the spec's packers accept. eta does not: a 3-bit field holds 0..7, so the
+ * decoder (C and spec alike) returns 2 - 7 = -5 .. 2, outside [-eta, eta]. */
+
+t1UnRange : [320][8] -> Bit
+t1UnRange v = inRange 0 1023 (simpleUnMirror`{10} v)
+
+etaUnRange : [96][8] -> Bit
+etaUnRange v = inRange (-5) 2 (bitUnMirror`{3} 2 v)
+
+t0UnRange : [416][8] -> Bit
+t0UnRange v = inRange (-4095) 4096 (bitUnMirror`{13} 4096 v)
+
+zUnRange : [640][8] -> Bit
+zUnRange v = inRange (-(2^^19 - 1)) (2^^19) (bitUnMirror`{20} (2^^19) v)
+
+// The out-of-range eta witness: first byte 0x07 (field 0 = 7). Both decoders
+// give -5 for coefficient 0, which no skEncode output contains.
+etaWitness : [96][8]
+etaWitness = [0x07] # zero
+
+etaWitnessOk : Bit
+etaWitnessOk = (bitUnMirror`{3} 2 etaWitness) @ 0 == -5
+            /\ (Spec::BitUnpack`{2, 2} etaWitness) @ 0 == -5
+            /\ ~ inR (-2) 2 ((bitUnMirror`{3} 2 etaWitness) @ 0)

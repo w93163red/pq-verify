@@ -1,0 +1,162 @@
+// Cryptol-level half of the NTT proofs: the mirrors ntt / invNtt (Mirror.cry)
+// equal FIPS 203 NTT / NTTInv on reduced inputs. Included by a1_ntt.saw; also
+// runs alone (it needs no bitcode).
+
+import "Mirror.cry";
+import "Hom.cry";
+import "Layers.cry";
+
+enable_experimental;
+
+let arith = ["reduce", "reduce_once"];
+
+// Hom lemmas. run.sh runs `:exhaust` on addOKx .. diffOKx first and stops
+// unless all pass; those enumerations cover every input where the lemma's
+// antecedent holds, so each statement below is true for all inputs.
+let hom_lemma name t = prove_print
+    (admit (str_concat name ": exhaustively checked by run.sh (Cryptol :exhaust)")) t;
+add_t  <- hom_lemma "addOK"  {{ \x y -> addOK x y == True }};
+sub_t  <- hom_lemma "subOK"  {{ \x y -> subOK x y == True }};
+mulc_t <- hom_lemma "mulcOK" {{ \x c -> mulcOK x c == True }};
+wide_t <- hom_lemma "wideOK" {{ \c d -> wideOK c d == True }};
+diff_t <- hom_lemma "diffOK" {{ \a b -> diffOK a b == True }};
+let hom = ["addOK", "subOK", "mulcOK", "wideOK", "diffOK"];
+let hom_ss = addsimps [add_t, sub_t, mulc_t, wide_t, diff_t] empty_ss;
+
+let opaque = concat arith ["toI", "toI32", "addI", "subI", "mulI", "modI"];
+
+// One mirror layer refines its Integer layer on reduced inputs.
+let layer_thm hyps impl ispec = do {
+    ok <- prove_print (w4_unint_z3 opaque) {{ \v -> iLayerOK hyps impl ispec v }};
+    hy <- prove_print (do { goal_eval_unint hom; simplify hom_ss; w4_unint_z3 hom; })
+              {{ \v -> hyps v }};
+    prove_print (do {
+        v <- goal_intro "v";
+        goal_insert_and_specialize ok [v];
+        goal_insert_and_specialize hy [v];
+        w4_unint_z3 (concat opaque hom);
+    }) {{ \v -> layerOK impl ispec v }};
+};
+
+// Each Integer layer maps onto its Z q layer, for every input.
+// cvc5: z3 times out on these (mod-q Presburger over 256 independent lanes).
+let z_rule ilayer zlayer = prove_print (w4_unint_cvc5 []) {{ \u -> fromIv (ilayer u) == zlayer (fromIv u) }};
+
+print "forward layers";
+f128 <- layer_thm {{ nttLayerHyps 128 }} {{ nttLayer 128 }} {{ layerI 128 }};
+f64  <- layer_thm {{ nttLayerHyps 64 }}  {{ nttLayer 64 }}  {{ layerI 64 }};
+f32  <- layer_thm {{ nttLayerHyps 32 }}  {{ nttLayer 32 }}  {{ layerI 32 }};
+f16  <- layer_thm {{ nttLayerHyps 16 }}  {{ nttLayer 16 }}  {{ layerI 16 }};
+f8   <- layer_thm {{ nttLayerHyps 8 }}   {{ nttLayer 8 }}   {{ layerI 8 }};
+f4   <- layer_thm {{ nttLayerHyps 4 }}   {{ nttLayer 4 }}   {{ layerI 4 }};
+f2   <- layer_thm {{ nttLayerHyps 2 }}   {{ nttLayer 2 }}   {{ layerI 2 }};
+
+print "inverse layers";
+i2   <- layer_thm {{ invNttLayerHyps 2 }}   {{ invNttLayer 2 }}   {{ invLayerI 2 }};
+i4   <- layer_thm {{ invNttLayerHyps 4 }}   {{ invNttLayer 4 }}   {{ invLayerI 4 }};
+i8   <- layer_thm {{ invNttLayerHyps 8 }}   {{ invNttLayer 8 }}   {{ invLayerI 8 }};
+i16  <- layer_thm {{ invNttLayerHyps 16 }}  {{ invNttLayer 16 }}  {{ invLayerI 16 }};
+i32  <- layer_thm {{ invNttLayerHyps 32 }}  {{ invNttLayer 32 }}  {{ invLayerI 32 }};
+i64  <- layer_thm {{ invNttLayerHyps 64 }}  {{ invNttLayer 64 }}  {{ invLayerI 64 }};
+i128 <- layer_thm {{ invNttLayerHyps 128 }} {{ invNttLayer 128 }} {{ invLayerI 128 }};
+isc  <- layer_thm {{ scaleHyps }} {{ scalarMultConst 3303 }} {{ scaleI }};
+
+print "mirror refines Integer NTT";
+let layer_fns = ["nttLayer", "invNttLayer", "scalarMultConst", "layerI", "invLayerI", "scaleI"];
+ntt_mirror_i <- prove_print (do {
+    v <- goal_intro "v";
+    goal_insert_and_specialize f128 [v];
+    let x1 = {{ nttLayer 128 v }};
+    goal_insert_and_specialize f64 [x1];
+    let x2 = {{ nttLayer 64 x1 }};
+    goal_insert_and_specialize f32 [x2];
+    let x3 = {{ nttLayer 32 x2 }};
+    goal_insert_and_specialize f16 [x3];
+    let x4 = {{ nttLayer 16 x3 }};
+    goal_insert_and_specialize f8 [x4];
+    let x5 = {{ nttLayer 8 x4 }};
+    goal_insert_and_specialize f4 [x5];
+    let x6 = {{ nttLayer 4 x5 }};
+    goal_insert_and_specialize f2 [x6];
+    w4_unint_z3 (concat layer_fns ["toI"]);
+}) {{ \v -> layerOK ntt nttI v }};
+
+invntt_mirror_i <- prove_print (do {
+    v <- goal_intro "v";
+    goal_insert_and_specialize i2 [v];
+    let x1 = {{ invNttLayer 2 v }};
+    goal_insert_and_specialize i4 [x1];
+    let x2 = {{ invNttLayer 4 x1 }};
+    goal_insert_and_specialize i8 [x2];
+    let x3 = {{ invNttLayer 8 x2 }};
+    goal_insert_and_specialize i16 [x3];
+    let x4 = {{ invNttLayer 16 x3 }};
+    goal_insert_and_specialize i32 [x4];
+    let x5 = {{ invNttLayer 32 x4 }};
+    goal_insert_and_specialize i64 [x5];
+    let x6 = {{ invNttLayer 64 x5 }};
+    goal_insert_and_specialize i128 [x6];
+    let x7 = {{ invNttLayer 128 x6 }};
+    goal_insert_and_specialize isc [x7];
+    w4_unint_z3 (concat layer_fns ["toI"]);
+}) {{ \v -> layerOK invNtt invNttI v }};
+
+print "Integer NTT maps onto layered Z q NTT";
+zf128 <- z_rule {{ layerI 128 }} {{ layerZ 128 }};
+zf64  <- z_rule {{ layerI 64 }}  {{ layerZ 64 }};
+zf32  <- z_rule {{ layerI 32 }}  {{ layerZ 32 }};
+zf16  <- z_rule {{ layerI 16 }}  {{ layerZ 16 }};
+zf8   <- z_rule {{ layerI 8 }}   {{ layerZ 8 }};
+zf4   <- z_rule {{ layerI 4 }}   {{ layerZ 4 }};
+zf2   <- z_rule {{ layerI 2 }}   {{ layerZ 2 }};
+let zf = [zf128, zf64, zf32, zf16, zf8, zf4, zf2];
+zi2   <- z_rule {{ invLayerI 2 }}   {{ invLayerZ 2 }};
+zi4   <- z_rule {{ invLayerI 4 }}   {{ invLayerZ 4 }};
+zi8   <- z_rule {{ invLayerI 8 }}   {{ invLayerZ 8 }};
+zi16  <- z_rule {{ invLayerI 16 }}  {{ invLayerZ 16 }};
+zi32  <- z_rule {{ invLayerI 32 }}  {{ invLayerZ 32 }};
+zi64  <- z_rule {{ invLayerI 64 }}  {{ invLayerZ 64 }};
+zi128 <- z_rule {{ invLayerI 128 }} {{ invLayerZ 128 }};
+zs    <- z_rule {{ scaleI }} {{ scaleZ }};
+let zi = [zi2, zi4, zi8, zi16, zi32, zi64, zi128];
+ntt_i_z <- prove_print (do {
+    unfolding ["nttI", "nttZ"];
+    beta_reduce_goal;
+    simplify (addsimps zf empty_ss);
+    w4_unint_z3 ["layerZ", "layerI"];
+}) {{ \u -> nttZ (fromIv u) == fromIv (nttI u) }};
+invntt_i_z <- prove_print (do {
+    unfolding ["invNttI", "invNttZ"];
+    beta_reduce_goal;
+    simplify (addsimps (concat zi [zs]) empty_ss);
+    w4_unint_z3 ["invLayerZ", "invLayerI", "scaleZ", "scaleI"];
+}) {{ \u -> invNttZ (fromIv u) == fromIv (invNttI u) }};
+
+print "layered Z q NTT equals the spec";
+// cryptol-specs' NTTInv multiplies by `recip 128`, which SAW cannot evaluate
+// on Z q. This rewrite replaces it with 3303; run.sh checks
+// `recip (128 : Z 3329) == 3303` with Cryptol's own evaluator.
+r128 <- prove_print (admit "recip 128 = 3303 in Z 3329: checked by run.sh (Cryptol)")
+    {{ recip (128 : Z 3329) == 3303 }};
+ntt_z_spec <- prove_print w4 {{ \u -> specNttZ u == nttZ u }};
+invntt_z_spec <- prove_print (do {
+    unfolding ["specInvNttZ", "NTTInv", "fast_invntt"];
+    simplify (addsimp r128 empty_ss);
+    w4;
+}) {{ \u -> specInvNttZ u == invNttZ u }};
+
+print "mirror equals spec on reduced inputs";
+// For reduced v: ntt v is reduced and toSpec (ntt v) == SpecNTT::NTT (toSpec v).
+// Rewrite the spec side down to fromIv (nttI (toIv v)), then use the
+// mirror-to-Integer theorem with every NTT-sized function uninterpreted.
+let final mirror_i i_z z_spec impl zspec = prove_print (do {
+    unfolding ["toSpec"];
+    simplify (addsimps [z_spec, i_z] empty_ss);
+    v <- goal_intro "v";
+    goal_insert_and_specialize mirror_i [v];
+    w4_unint_z3 ["ntt", "invNtt", "nttI", "invNttI", "fromIv", "toIv"];
+}) {{ \v -> reduced v ==> (reduced (impl v) /\ toSpec (impl v) == zspec (toSpec v)) }};
+
+ntt_spec <- final ntt_mirror_i ntt_i_z ntt_z_spec {{ ntt }} {{ specNttZ }};
+invntt_spec <- final invntt_mirror_i invntt_i_z invntt_z_spec {{ invNtt }} {{ specInvNttZ }};
+print "NTT pair proved";

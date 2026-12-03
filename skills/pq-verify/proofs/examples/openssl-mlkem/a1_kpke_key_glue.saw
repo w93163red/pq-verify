@@ -1,0 +1,44 @@
+// genkey's K-PKE part == FIPS 203 K-PKE.KeyGen (a1_KPKE.cry: KeyGenX),
+// included by a1_kpke.saw after a1_kpke_enc_glue.saw.
+
+print "step: keygen glue";
+// The glue at the Integer instance, every parameter and piece uninterpreted.
+time (prove_print (glue_solver ["noiseE", "ntt", "multAddM", "encode12Any",
+    "absI", "redI", "noiseSI", "nttSI", "mulSI", "addSI", "zeroSI", "dotSI", "enc12SI"])
+    {{ \mm sigma -> keyGlueP primsKI mm sigma }});
+// At the FIPS 203 parameters: keySpecR is KeyGenX, and sampleFrom gives
+// aHatK's matrix.
+let key_spec_fns = concat spec_fns ["SamplePolyCBD", "PRF", "ByteEncode12", "G", "MultiplyNTTs", "toSpecV"];
+time (prove_print (glue_solver (concat key_spec_fns ["sampleU"])) {{ keySpecROkU }});
+time (prove_print (glue_solver ["toSpecV"]) {{ \mm (rho : [32][8]) ->
+    [ [ sampleFrom mm (rho # [j] # [i]) | j <- [0 .. 3] ] | i <- [0 .. 3] ] == aHatK primsKZ mm }});
+
+print "step: keygen Z q facts";
+time (prove_print (glue_solver ["MultiplyNTTs"]) {{ \row s -> keyFdot row s }});
+time (prove_print (glue_solver []) {{ \ev ps -> keyFreas ev ps }});
+enc_any <- time (prove_print w4 {{ \v -> encode12AnyOk v }});
+// keyFenc: encode12Any v == ByteEncode12 (toSpecV v) for reduced v, through
+// a1_codec.saw's theorem (its proof steps, repeated on this process: encOK
+// is admitted here and checked by run.sh with `:exhaust Codec encOKx`).
+enc_ok <- prove_print (admit "encOK: exhaustively checked by run.sh (Cryptol :exhaust encOKx)")
+    {{ \x -> encOK x == True }};
+enc_hyps <- prove_print (do { goal_eval_unint ["encOK"]; simplify (addsimp enc_ok empty_ss); w4_unint_z3 ["encOK"]; })
+    {{ \s -> encHyps s }};
+tb <- prove_print (do { unfolding ["toBitVec12"]; beta_reduce_goal; simplify (cryptol_ss ()); w4; })
+    {{ \(f : Z 3329) -> (fromInteger (fromZ f) : [12]) == toBitVec12 f }};
+enc12_spec <- prove_print (do {
+    unfolding ["encode12", "ByteEncode12"];
+    simplify (addsimp tb empty_ss);
+    s <- goal_intro "s";
+    goal_insert_and_specialize enc_hyps [s];
+    w4_unint_z3 ["toBitVec12", "toI"];
+}) {{ \s -> reduced s ==> encode12 s == encode12bv s }};
+time (prove_print (do {
+    v <- goal_intro "v";
+    goal_insert_and_specialize enc_any [v];
+    goal_insert_and_specialize enc12_spec [v];
+    unfolding ["keyFenc", "encode12", "encode12AnyOk"];
+    simplify (addsimp to_spec_v empty_ss);
+    w4_unint_z3 ["encode12Any", "encode12bv", "ByteEncode12", "toSpec", "reduced"];
+}) {{ \v -> keyFenc v }});
+print "keygen glue proved";

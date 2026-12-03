@@ -1,0 +1,230 @@
+/*
+ * Links the sampling mirrors (a27_sample.cry, which a27_sample.saw ties to
+ * the C) to FIPS 204 as cryptol-specs states it. Checked by a27_sample_check.sh, which
+ * labels each line proof, concrete or random test.
+ *
+ * Proofs (every input):
+ *   uniCandOk     CoeffFromThreeBytes (Alg. 14) is the C's 23-bit candidate,
+ *                 accepted iff < q.
+ *   etaNibOk      CoeffFromHalfByte (Alg. 15, eta = 2) is the C's
+ *                 2 - (t - (205 t >> 10) 5), accepted iff t < 15.
+ *   nonce16Ok, nonce8Ok   IntegerToBytes of the nonces is the C's byte order.
+ *   shapeId       the challenge pattern streams are all streams with that pattern.
+ * Tests only (z3, cvc5 and yices did not finish them symbolically: the
+ * Integer conversion of a 256-entry array):
+ *   uniStepOk     one rej_uniform iteration (writing at base c, length
+ *                 256 - c, count k) is one iteration of Algorithm 30 steps
+ *                 4-10 at j = c + k.
+ *   etaStepOk     the same for rej_eta and Algorithm 31 steps 4-16.
+ * Not machine-checked (paper): by induction over iterations, a call
+ * rej_*(coeffs + c, 256 - c, buf, n) is Algorithm 30/31 continued from
+ * j = c over buf; the C's calls follow one another over consecutive stream
+ * blocks, so uniEntry / etaEntry is Algorithm 30/31 over the stream prefix
+ * when the fill condition holds. The tests below check the whole chain
+ * against cryptol-specs' own RejNTTPoly / RejBoundedPoly text on chosen streams.
+ */
+module a27_sample_link where
+
+import Spec87 as Spec
+import a27_SpecSampling as SS
+import a27_sample
+import Packing (sint32, sints)
+import a27_unpack (zUnOk)
+
+toZq : [32] -> Z q
+toZq x = fromInteger (toInteger x)
+
+putZ : [256](Z q) -> [32] -> Z q -> [256](Z q)
+putZ a j z = [ if k == j then z else x | x <- a | k <- [0 .. 255] ]
+
+putI : [256]Integer -> [32] -> Integer -> [256]Integer
+putI a j z = [ if k == j then z else x | x <- a | k <- [0 .. 255] ]
+
+/* ---- per-candidate ---- */
+
+uniCandOk : [3]Byte -> Bit
+uniCandOk t = case Spec::CoeffFromThreeBytes (t @ 0) (t @ 1) (t @ 2) of
+    Some z -> (uniCand t < `q) /\ (z == toZq (uniCand t))
+    None -> ~ (uniCand t < `q)
+
+etaNibOk : [4] -> Bit
+etaNibOk n = case Spec::CoeffFromHalfByte n of
+    Some z -> (t < 15) /\ (sint32 (etaCoeff t) == z)
+    None -> ~ (t < 15)
+  where t = zext n : [32]
+
+/* ---- FIPS 204 Algorithms 30 and 31, one loop iteration, as in the text ---- */
+
+// Algorithm 30 steps 4-10 (while j < 256: s <- G.squeeze(3);
+// a_hat[j] <- CoeffFromThreeBytes(s); j++ unless it returned bottom).
+alg30Step : ([32], [256](Z q)) -> [3]Byte -> ([32], [256](Z q))
+alg30Step (j, a) s =
+    if j < 256 then (case Spec::CoeffFromThreeBytes (s @ 0) (s @ 1) (s @ 2) of
+                        Some z -> (j + 1, putZ a j z)
+                        None -> (j, a))
+    else (j, a)
+
+// Algorithm 31 steps 4-16 (z <- H.squeeze(1); z0 = CoeffFromHalfByte(z mod 16),
+// z1 = CoeffFromHalfByte(floor(z / 16)); store z0, then z1 if j < 256).
+alg31Step : ([32], [256]Integer) -> Byte -> ([32], [256]Integer)
+alg31Step (j, a) z = if j < 256 then (j2, a2) else (j, a)
+  where
+    (j1, a1) = case Spec::CoeffFromHalfByte (drop`{4} z) of
+                   Some v -> (j + 1, putI a j v)
+                   None -> (j, a)
+    (j2, a2) = case Spec::CoeffFromHalfByte (take`{4} z) of
+                   Some v -> if j1 < 256 then (j1 + 1, putI a1 j1 v) else (j1, a1)
+                   None -> (j1, a1)
+
+// One C iteration at base c with len = 256 - c and count k is one
+// algorithm iteration at j = c + k, and keeps k <= 256 - c.
+uniStepOk : [32] -> [32] -> Poly -> [3]Byte -> Bit
+uniStepOk c k r t = (c <= 256) /\ (k <= 256 - c) ==>
+    (c + k1 == j1) /\ (map toZq r1 == a1) /\ (k1 <= 256 - c)
+  where
+    (k1, r1) = rejUniStep c (256 - c) (k, r) t
+    (j1, a1) = alg30Step (c + k, map toZq r) t
+
+etaStepOk : [32] -> [32] -> Poly -> Byte -> Bit
+etaStepOk c k r z = (c <= 256) /\ (k <= 256 - c) ==>
+    (c + k1 == j1) /\ (sints r1 == a1) /\ (k1 <= 256 - c)
+  where
+    (k1, r1) = rejEtaStep c (256 - c) (k, r) z
+    (j1, a1) = alg31Step (c + k, sints r) z
+
+/* ---- nonces ---- */
+
+nonce16Ok : [16] -> Bit
+nonce16Ok n = Spec::IntegerToBytes`{2} (toInteger n) == le16 n
+
+nonce8Ok : [8] -> Bit
+nonce8Ok b = Spec::IntegerToBytes`{1} (toInteger b) == [b]
+
+/* ---- tests against cryptol-specs' text on chosen streams ---- */
+
+// The entries the C proofs state, over explicit blocks, against cryptol-specs'
+// RejNTTPoly / RejBoundedPoly read from the same stream (any tail).
+uniStreamOk : Blk128 -> Bit
+uniStreamOk blks = uniFills blks ==>
+    map toZq (uniEntry blks) == SS::RejNTTPolyOnStream (join blks # repeat 0xff)
+
+etaStreamOk : Blk256 -> Bit
+etaStreamOk blks = etaFills blks ==>
+    sints (etaEntry blks) == SS::RejBoundedPolyOnStream (join blks # repeat 0xff)
+
+// Random blocks almost never reject (rej_uniform) or reject 1/16 of the
+// nibbles (rej_eta). These variants force rejections: a masked triple / byte
+// becomes ff ff ff / ff (rejected). uniForce6 rejects the first 30 triples,
+// so the first five blocks give at most 250 and the sixth block is read.
+uniMasked : Blk128 -> [336][2] -> Bit
+uniMasked blks mask = uniStreamOk (split (join [ if m == 3 then [0xff, 0xff, 0xff] else t
+                                               | t <- split`{336} (join blks) | m <- mask ]))
+
+uniForce6 : Blk128 -> Bit
+uniForce6 blks = ~ (uniC1 b6 == 256) /\ uniStreamOk b6
+  where b6 = split ((repeat`{90} 0xff) # drop`{90} (join blks)) : Blk128
+
+etaMasked : Blk256 -> [272][2] -> Bit
+etaMasked blks mask = etaStreamOk (split [ if m == 3 then 0xff else b | b <- join blks | m <- mask ])
+
+// The stream in which every nibble is rejected except where the second
+// block must be used: first block all ff, second block random.
+etaForce2 : [136]Byte -> Bit
+etaForce2 b = (etaC1 blks == 0) /\ etaStreamOk blks
+  where blks = [repeat 0xff, b]
+
+/* ---- real seeds (SHAKE evaluated): the C's contracts are the spec's ---- */
+
+seedUniOk : [34]Byte -> Bit
+seedUniOk inp = uniFills (xof128 inp) ==> map toZq (uniEntry (xof128 inp)) == Spec::RejNTTPoly inp
+
+seedEtaOk : [66]Byte -> Bit
+seedEtaOk inp = etaFills (etaBlocks inp) ==> sints (etaEntry (etaBlocks inp)) == Spec::RejBoundedPoly inp
+
+// ExpandMask entry: polyz_unpack of the first 640 bytes of H(rho' || nonce).
+seedGammaOk : [64]Byte -> [16] -> Bit
+seedGammaOk rho n = sints (gammaEntry (rho # le16 n)) == (Spec::ExpandMask rho (toInteger n)) @ 0
+
+// ExpandMask at the C's nonces: polyvecl_uniform_gamma1(v, rho, n) gives
+// v[r] from nonce 7 n + r (uint16), FIPS 204 ExpandMask(rho, kappa) with
+// kappa = 7 n (Sign_internal's kappa after n rejections).
+expandMaskOk : [64]Byte -> [16] -> Bit
+expandMaskOk rho n = [ sints (gammaEntry (rho # le16 (7 * n + r))) | r <- [0 .. 6] ]
+                     == Spec::ExpandMask rho (7 * toInteger n)
+
+/* ---- SampleInBall ---- */
+
+// The general mirror against cryptol-specs' SampleInBall text on the same stream.
+chalStreamOk : Blk256c -> Bit
+chalStreamOk blks = chalFills blks ==>
+    sints (chalMirror blks).1 == SS::SampleInBallOnStream (join blks # repeat 0x00)
+
+// Every byte after the signs in the first block is 0xff (rejected for
+// every i < 255), so all samples come from the second block.
+chalCross : [8]Byte -> [136]Byte -> Bit
+chalCross s b = ((chalMirror blks).0 >= 136) /\ chalStreamOk blks
+  where blks = [s # repeat 0xff, b]
+
+seedChalOk : [64]Byte -> Bit
+seedChalOk seed = chalFills blks ==> sints (chalMirror blks).1 == Spec::SampleInBall seed
+  where blks = xof256c seed
+
+// The pattern contracts a27_sample.saw proves are the general mirror on
+// streams with that pattern.
+patLinkOk : Pat -> Blk256c -> Bit
+patLinkOk pat x = patOk pat y /\ (chalMirror y).0 < 272 /\ chalAt pat y == (chalMirror y).1
+  where y = shape pat x
+
+// shape is the identity on streams that already have pattern pat, so the
+// SAW proof over shape pat x covers every such stream.
+shapeId : Pat -> Blk256c -> Bit
+shapeId pat y = patOk pat y ==> shape pat y == y
+
+/* ---- negative controls (a27_sample_check.sh requires both to FAIL) ---- */
+
+// The stream shifted by one candidate: the harness must notice.
+negUni : Blk128 -> Bit
+negUni blks = uniFills blks ==>
+    map toZq (uniEntry blks) == SS::RejNTTPolyOnStream (drop`{3} (join blks) # repeat 0xff)
+
+negChal : Blk256c -> Bit
+negChal blks = chalFills blks ==>
+    sints (chalMirror blks).1 == SS::SampleInBallOnStream (drop`{1} (join blks) # repeat 0x00)
+
+// Test wrappers for the step lemmas with inputs inside their precondition
+// (c <= 256, k <= 256 - c); random 32-bit c, k would almost never meet it.
+uniStepT : [9] -> [9] -> Poly -> [3]Byte -> Bit
+uniStepT c9 k9 r t = uniStepOk c k r t /\ (c <= 256) /\ (k <= 256 - c)
+  where c = zext c9 % 257
+        k = zext k9 % (257 - c)
+
+etaStepT : [9] -> [9] -> Poly -> Byte -> Bit
+etaStepT c9 k9 r z = etaStepOk c k r z /\ (c <= 256) /\ (k <= 256 - c)
+  where c = zext c9 % 257
+        k = zext k9 % (257 - c)
+
+// chalAt on the stream's own pattern is the general mirror.
+chalPatOk : Blk256c -> Bit
+chalPatOk blks = chalFills blks ==> chalAt (patOf blks) blks == (chalMirror blks).1
+
+// The three test streams of a27_sample.saw finish inside the two blocks,
+// with any sign bytes.
+chalTestFill : Bit
+chalTestFill = and [ chalFills (split (zero # chalTestRest s)) | s <- [0, 1, 2] ]
+
+// The count never passes len (one iteration; by induction, every call), so
+// the first call's count c1 is one of 0 .. 256 and the 257 case proofs
+// cover every stream.
+uniCountStep : [32] -> [32] -> Poly -> [3]Byte -> Bit
+uniCountStep len ctr r t = ctr <= len ==> (rejUniStep 0 len (ctr, r) t).0 <= len
+
+etaCountStep : [32] -> [32] -> Poly -> Byte -> Bit
+etaCountStep len ctr r b = ctr <= len ==> (rejEtaStep 0 len (ctr, r) b).0 <= len
+
+// The poly_challenge test streams exercise the swap: in each, some sample
+// lands on a position an earlier sample already set (b <= i, c[b] != 0).
+chalTestSwaps : Bit
+chalTestSwaps = and [ hits (split (zero # chalTestRest s)) | s <- [0, 1, 2] ]
+  where
+    hits blks = or [ (k < j) /\ (vals @ j == vals @ k) | (j : [8]) <- [0 .. 59], (k : [8]) <- [0 .. 59] ]
+      where vals = [ (join blks) @ p | p <- chalPos (patOf blks) ]

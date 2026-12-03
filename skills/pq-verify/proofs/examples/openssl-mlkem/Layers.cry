@@ -1,0 +1,156 @@
+/*
+ * Links the C mirrors in Mirror.cry to the FIPS 203 spec in cryptol-specs.
+ *
+ * nttZ / invNttZ restate the spec's recursive NTT and NTTInv as seven in-place
+ * layers over Z q, in the order and orientation the C uses; layerI etc. are
+ * the same layers over Integer with explicit `% q`. a1_ntt.saw proves:
+ *   (1) the five hom lemmas, by exhaustive enumeration in Cryptol;
+ *   (2) each mirror layer refines its Integer layer on reduced inputs, with
+ *       the arithmetic uninterpreted so only hom lemma instances matter;
+ *   (3) each Integer layer maps onto its Z q layer (unconditional);
+ *   (4) the layered Z q forms equal SpecNTT::NTT / SpecNTT::NTTInv.
+ */
+module Layers where
+
+import Mirror
+import Hom
+import Primitive::Asymmetric::KEM::ML_KEM::Instantiations::ML_KEM1024 as Spec
+import submodule Spec::NTT as SpecNTT
+
+type q = 3329
+type PolyZ = [256](Z q)
+
+type PolyI = [256]Integer
+
+reduced : Poly16 -> Bit
+reduced p = all (\x -> x < 3329) p
+
+constZ : {n} (fin n) => [n] -> Z q
+constZ x = fromInteger (toInteger x)
+
+toIv : Poly16 -> PolyI
+toIv p = map toI p
+
+fromIv : PolyI -> PolyZ
+fromIv u = map fromInteger u
+
+toSpec : Poly16 -> PolyZ
+toSpec p = fromIv (toIv p)
+
+fromSpec : PolyZ -> Poly16
+fromSpec p = map (\x -> fromInteger (fromZ x)) p
+
+specNttZ : PolyZ -> PolyZ
+specNttZ = SpecNTT::NTT
+
+specInvNttZ : PolyZ -> PolyZ
+specInvNttZ = SpecNTT::NTTInv
+
+specNtt : Poly16 -> Poly16
+specNtt p = fromSpec (specNttZ (toSpec p))
+
+specInvNtt : Poly16 -> Poly16
+specInvNtt p = fromSpec (specInvNttZ (toSpec p))
+
+// ct_butterfly with halflen = off; block b uses zeta_expc @ (128/off + b).
+layerZ : [16] -> PolyZ -> PolyZ
+layerZ off v = [ coeff i | i <- [0 .. 255] ]
+  where
+    z i = constZ (kNTTRoots @ (128 / off + i / (2 * off)))
+    coeff i =
+      if (i && off) == 0
+      then v @ i + z i * v @ (i + off)
+      else v @ (i - off) - z (i - off) * v @ i
+
+// Gentleman-Sande butterfly in OpenSSL's orientation: upper = zi * (a - b)
+// with zi from kInverseNTTRoots. The spec writes z * (b - a) with z = -zi.
+invLayerZ : [16] -> PolyZ -> PolyZ
+invLayerZ off v = [ coeff i | i <- [0 .. 255] ]
+  where
+    z i = constZ (kInverseNTTRoots @ (129 - 256 / off + i / (2 * off)))
+    coeff i =
+      if (i && off) == 0
+      then v @ i + v @ (i + off)
+      else z i * (v @ (i - off) - v @ i)
+
+scaleZ : PolyZ -> PolyZ
+scaleZ v = [ constZ (3303 : [16]) * x | x <- v ]
+
+// Written as explicit nestings so rewriting with per-layer theorems can
+// walk them one layer at a time.
+nttZ : PolyZ -> PolyZ
+nttZ v = layerZ 2 (layerZ 4 (layerZ 8 (layerZ 16 (layerZ 32 (layerZ 64 (layerZ 128 v))))))
+
+invNttZ : PolyZ -> PolyZ
+invNttZ v =
+  scaleZ (invLayerZ 128 (invLayerZ 64 (invLayerZ 32 (invLayerZ 16
+    (invLayerZ 8 (invLayerZ 4 (invLayerZ 2 v)))))))
+
+layerI : [16] -> PolyI -> PolyI
+layerI off v = [ coeff i | i <- [0 .. 255] ]
+  where
+    z i = constI (kNTTRoots @ (128 / off + i / (2 * off)))
+    coeff i =
+      if (i && off) == 0
+      then addI (v @ i) (mulI (z i) (v @ (i + off)))
+      else subI (v @ (i - off)) (mulI (z (i - off)) (v @ i))
+
+invLayerI : [16] -> PolyI -> PolyI
+invLayerI off v = [ coeff i | i <- [0 .. 255] ]
+  where
+    z i = constI (kInverseNTTRoots @ (129 - 256 / off + i / (2 * off)))
+    coeff i =
+      if (i && off) == 0
+      then addI (v @ i) (v @ (i + off))
+      else mulI (z i) (subI (v @ (i - off)) (v @ i))
+
+scaleI : PolyI -> PolyI
+scaleI v = [ mulI (constI (3303 : [16])) x | x <- v ]
+
+nttI : PolyI -> PolyI
+nttI v = layerI 2 (layerI 4 (layerI 8 (layerI 16 (layerI 32 (layerI 64 (layerI 128 v))))))
+
+invNttI : PolyI -> PolyI
+invNttI v =
+  scaleI (invLayerI 128 (invLayerI 64 (invLayerI 32 (invLayerI 16
+    (invLayerI 8 (invLayerI 4 (invLayerI 2 v)))))))
+
+// Hom lemma instances at every argument one forward layer passes to
+// reduce / reduce_once, written exactly as nttLayer computes them.
+nttLayerHyps : [16] -> Poly16 -> Bit
+nttLayerHyps off v = and [ hyp i | i <- [0 .. 255] ]
+  where
+    zetaOf i = zext (kNTTRoots @ (128 / off + i / (2 * off))) : [32]
+    oddOf i = reduce ((zext (v @ (i + off)) : [32]) * zetaOf i)
+    hyp i =
+      if (i && off) == 0
+      then mulcOK (v @ (i + off)) (zetaOf i)
+           /\ addOK (oddOf i) (v @ i)
+           /\ subOK (v @ i) (oddOf i)
+      else True
+
+invNttLayerHyps : [16] -> Poly16 -> Bit
+invNttLayerHyps off v = and [ hyp i | i <- [0 .. 255] ]
+  where
+    zetaOf i = zext (kInverseNTTRoots @ (129 - 256 / off + i / (2 * off))) : [32]
+    hyp i =
+      if (i && off) == 0
+      then addOK (v @ (i + off)) (v @ i)
+           /\ diffOK (v @ i) (v @ (i + off))
+           /\ wideOK (zetaOf (i + off)) (zext (v @ i) - zext (v @ (i + off)) + kPrime)
+      else True
+
+scaleHyps : Poly16 -> Bit
+scaleHyps v = and [ mulcOK x (zext (3303 : [16])) | x <- v ]
+
+iLayerOK : (Poly16 -> Bit) -> (Poly16 -> Poly16) -> (PolyI -> PolyI) -> Poly16 -> Bit
+iLayerOK hyps impl spec v =
+    hyps v ==> reduced v ==> (reduced w /\ toIv w == spec (toIv v))
+  where w = impl v
+
+layerOK : (Poly16 -> Poly16) -> (PolyI -> PolyI) -> Poly16 -> Bit
+layerOK impl spec v = reduced v ==> (reduced w /\ toIv w == spec (toIv v))
+  where w = impl v
+
+zLayerOK : (PolyI -> PolyI) -> (PolyZ -> PolyZ) -> PolyI -> Bit
+zLayerOK impl spec u = fromIv (impl u) == spec (fromIv u)

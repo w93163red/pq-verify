@@ -1,0 +1,37 @@
+// sample_scalar (included by a1_sample.saw).
+//
+// Its contract (sample_spec true, a1_sample_specs.saw) is ASSUMED, not
+// proved. SAW 1.6 explores this function path by path: the inner loop's
+// break (256 coefficients reached) and the outer squeeze loop are not
+// merged, so without path satisfiability checking every break spawns
+// further squeezes (579 squeeze calls before an 8 GB heap ran out), and
+// with it the break-feasibility queries over the 448-candidate counter
+// take minutes each (z3 did not answer one in 15 minutes; yices hit the
+// 10 s crucible timeout after 3 blocks and then desynchronised). The C has
+// no cutpoint, and the project does not edit the source.
+//
+// Evidence for the assumed contract:
+//   * a1_Sample.cry stepIsAlg7 (proved, every state and triple): one pass of
+//     the C's inner-loop body, as tripleStep transcribes it, is one step of
+//     Algorithm 7 (steps 4-15); sampleLoop folds it over the K blocks.
+//   * a1_sample_check.sh tests sampleIsAlg7 and the stream checks against
+//     the cryptol-specs SampleNTT (random, low-accept, real SHAKE128, seed4).
+//   * Below, SAW simulates the C bitcode on concrete SHAKE128 streams
+//     (xofBlocks interpreted) and checks the contract on each, including
+//     seed4, whose entry needs the fourth block.
+print "step: sample_scalar on concrete SHAKE128 streams (the contract is assumed)";
+let sample_concrete seed = llvm_verify m "sample_scalar" [squeeze_ov] false (do {
+    out <- llvm_alloc scalar_t;
+    r0 <- llvm_fresh_var "r0" (llvm_array 256 i16);
+    llvm_points_to out (scalar_val r0);
+    ctx <- llvm_alloc ctx_t;
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake128 1 0 (seed # zero) }});
+    llvm_execute_func [out, ctx];
+    llvm_points_to out (scalar_val {{ entry r0 seed }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake128 2 (blocksUsed (xofBlocks seed)) (seed # zero) }});
+    ret1;
+}) w4;
+// About 4 minutes per stream (SAW evaluates SHAKE128 itself).
+for [ {{ seed4 }}, {{ (zero : [32][8]) # [1, 2] }} ]
+    (\seed -> time (sample_concrete seed));
+sample_ov <- llvm_unsafe_assume_spec m "sample_scalar" (sample_spec true);

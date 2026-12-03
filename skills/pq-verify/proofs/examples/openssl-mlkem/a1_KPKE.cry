@@ -1,0 +1,560 @@
+/*
+ * OpenSSL ML-KEM-1024 K-PKE layer (crypto/ml_kem/ml_kem.c decrypt_cpa,
+ * encrypt_cpa, genkey) against FIPS 203 Algorithms 13-15 as cryptol-specs
+ * states them (a1_SpecKPKE.cry, copied by a1_kpke_extract.py; DecryptS,
+ * EncryptT and KeyGenX are the spec functions with the values OpenSSL keeps
+ * decoded or expanded as parameters).
+ *
+ * The proof has three layers:
+ *   1. a1_kpke_c.saw proves each C function equal to its mirror (decM,
+ *      encM, the key* functions), every callee replaced by its override;
+ *   2. the mirror equals the spec through an abstract glue (decGlueP,
+ *      encGlueP, keyGlueP) over a polynomial carrier p. SAW proves it at
+ *      the Integer instance with every parameter and mirror function
+ *      uninterpreted, so it holds for every interpretation, in particular
+ *      the Z q one (primsDZ, primsEZ, primsKZ); the *SpecPZ / *SpecROk
+ *      steps tie that instance to the copied spec text;
+ *   3. the Z q instances of the glue's hypotheses are separate lemmas
+ *      (a1_kpke_*_glue.saw): per-poly facts from the per-coefficient facts
+ *      that a1_kpke_check.sh checks with :exhaust, the NTT theorems of
+ *      a1_ntt_math.saw (nttFact, invFact), the CBD link (cbdFact), the
+ *      encoder facts, and Mult.cry innerSpec / multAddSpec (innerFact,
+ *      maddFact), which a1_mult.saw proves at the Integer instance.
+ * Steps 1-3 compose on paper: SAW never states "C == FIPS 203" as one
+ * theorem.
+ */
+module a1_KPKE where
+
+import Mirror
+import MultMirror (multM, multAddM, innerM)
+import Compress (compressC, decompressC)
+import Codec (decodeD, encodeD, encode12bv, fitsBits)
+import Layers (reduced, toSpec)
+import SpecPrivate as SP
+import a1_SpecKPKE as KS
+import a1_SpecSampling as SS
+import a1_Sample (noise, cbdMirror, prf2, entry, entryFills, hashG)
+import submodule KS::K_PKE as KP
+import Primitive::Asymmetric::KEM::ML_KEM::Instantiations::ML_KEM1024 as Spec
+import submodule Spec::NTT as SpecNTT
+
+type q = 3329
+type Byte = [8]
+
+// scalar_sub(lhs, rhs): lhs[i] = reduce_once(lhs[i] - rhs[i] + q).
+subPoly : Poly16 -> Poly16 -> Poly16
+subPoly a b = [ reduce_once (x - y + 3329) | x <- a | y <- b ]
+
+// scalar_add(lhs, rhs): lhs[i] = reduce_once(lhs[i] + rhs[i]).
+addPoly : Poly16 -> Poly16 -> Poly16
+addPoly a b = [ reduce_once (x + y) | x <- a | y <- b ]
+
+/* ---------- decrypt_cpa ---------- */
+
+// The mirror pieces, named so the proofs can keep them uninterpreted.
+dcmp11v : [352]Byte -> Poly16
+dcmp11v x = map (\v -> decompressC v 11) (decodeD`{11} x)
+dcmp5v : [160]Byte -> Poly16
+dcmp5v x = map (\v -> decompressC v 5) (decodeD`{5} x)
+encM1 : Poly16 -> [32]Byte
+encM1 w = encodeD`{1} (map (\x -> compressC x 1) w)
+
+// vector_decode_decompress_ntt(u, ctext, 11, 4): u[i] = ntt (dcmp11v c_i).
+decU : [1408]Byte -> [4]Poly16
+decU c1 = map ntt (map dcmp11v (split`{4} c1))
+
+// decrypt_cpa(out, ctext, u, key): out, in its order: the u vector, v,
+// inner_product_montgomery (inner_product_generic), the inverse NTT,
+// scalar_sub, scalar_compress (1), scalar_encode_1.
+decM : [4]Poly16 -> [1568]Byte -> [32]Byte
+decM s c = encM1 (subPoly (dcmp5v (drop`{1408} c)) (invNtt (innerM s (decU (take`{1408} c)))))
+
+/* ---------- facts the glue uses ---------- */
+
+toZ16 : [16] -> Z q
+toZ16 x = fromInteger (toInteger x)
+
+// Layers' toSpec, through toZ16, so that the glue can keep toZ16
+// uninterpreted (toSpecVOk).
+toSpecV : Poly16 -> [256](Z q)
+toSpecV v = map toZ16 v
+
+property toSpecVOk v = toSpecV v == toSpec v
+
+// Compress.cry decompress11OK / decompress5OK (run.sh, :exhaust), with the
+// range FIPS 203 Decompress has.
+decomp11Fact : [11] -> Bit
+decomp11Fact y = (toZ16 x == SP::Decompress`{11} y) && (x < 3329)
+  where x = decompressC (zext y) 11
+decomp5Fact : [5] -> Bit
+decomp5Fact y = (toZ16 x == SP::Decompress`{5} y) && (x < 3329)
+  where x = decompressC (zext y) 5
+
+// scalar_sub per coefficient.
+subFact : [16] -> [16] -> Bit
+subFact x y = ((x < 3329) && (y < 3329)) ==>
+    ((toZ16 r == toZ16 x - toZ16 y) && (r < 3329))
+  where r = reduce_once (x - y + 3329)
+
+// Compress.cry compress1OK (run.sh, :exhaust).
+cmp1Fact : [16] -> Bit
+cmp1Fact x = (x < 3329) ==> (compressC x 1 == zext (SP::Compress`{1} (toZ16 x)))
+
+property decomp11Ok y = decomp11Fact y
+property decomp5Ok y = decomp5Fact y
+property cmp1Ok (x : [12]) = cmp1Fact (zext x)
+// Negative control for a1_kpke_check.sh: false, must give a counterexample.
+property cmp1Neg (x : [12]) = (zext x < (3329 : [16])) ==>
+    (compressC (zext x) 1 == zext (SP::Compress`{1} (toZ16 (zext x + 1))))
+// subFact on its whole domain, in four slices by the top two bits of x.
+property subOkSlice (h : [2]) (xl : [10]) (y : [12]) = subFact (zext (h # xl)) (zext y)
+
+// FIPS 203 Algorithm 15 restated over the slices decrypt_cpa reads
+// (decSpecROk: equal to DecryptS, the primitives uninterpreted).
+decU' : [1568]Byte -> [4][256](Z q)
+decU' c = [ map SP::Decompress`{11} (SP::ByteDecode`{11} x) | x <- split`{4} (take`{1408} c) ]
+decV' : [1568]Byte -> [256](Z q)
+decV' c = map SP::Decompress`{5} (SP::ByteDecode`{5} (drop`{1408} c))
+decSpecR : [4][256](Z q) -> [1568]Byte -> [32]Byte
+decSpecR sh c = SP::ByteEncode`{1} (map SP::Compress`{1} (decV' c - SpecNTT::NTTInv (SpecNTT::dotVecVec sh (map SpecNTT::NTT (decU' c)))))
+property decSpecROk sh c = KP::DecryptS sh c == decSpecR sh c
+
+/* ---------- the decrypt glue, abstract form ---------- */
+
+// The glue is stated over an abstract polynomial carrier p: absP maps an
+// OpenSSL polynomial to its spec value, and the spec steps are parameters.
+type PrimsD p = { absP : Poly16 -> p, red : Poly16 -> Bit
+                , dU : [352]Byte -> p, dV : [160]Byte -> p
+                , nttS : p -> p, invS : p -> p, dotS : [4]p -> [4]p -> p
+                , subS : p -> p -> p, encS : p -> [32]Byte }
+
+decSpecP : {p} PrimsD p -> [4]p -> [1568]Byte -> [32]Byte
+decSpecP P sh c = P.encS (P.subS (P.dV (drop`{1408} c))
+                                (P.invS (P.dotS sh (map P.nttS (map P.dU (split`{4} (take`{1408} c)))))))
+
+decGlueP : {p} (Eq p) => PrimsD p -> [4]Poly16 -> [1568]Byte -> Bit
+decGlueP P s c = (all P.red s && hyps) ==> (decM s c == decSpecP P (map P.absP s) c)
+  where
+    xs = split`{4} (take`{1408} c) : [4][352]Byte
+    u1 = map dcmp11v xs
+    u2 = map ntt u1
+    ip = innerM s u2
+    mask = invNtt ip
+    v1 = dcmp5v (drop`{1408} c)
+    w = subPoly v1 mask
+    fu x = (P.absP (dcmp11v x) == P.dU x) && P.red (dcmp11v x)
+    fntt v = P.red v ==> (P.red (ntt v) && (P.absP (ntt v) == P.nttS (P.absP v)))
+    finv v = P.red v ==> (P.red (invNtt v) && (P.absP (invNtt v) == P.invS (P.absP v)))
+    hyps = all fu xs
+        && (P.absP v1 == P.dV (drop`{1408} c)) && P.red v1
+        && all fntt u1
+        && ((all P.red s && all P.red u2) ==> (P.red ip && (P.absP ip == P.dotS (map P.absP s) (map P.absP u2))))
+        && finv ip
+        && ((P.red v1 && P.red mask) ==> (P.red w && (P.absP w == P.subS (P.absP v1) (P.absP mask))))
+        && (P.red w ==> (encM1 w == P.encS (P.absP w)))
+
+// The Integer instance: each parameter a named function, uninterpreted in
+// the SAW proof (its body is never used).
+absI : Poly16 -> Integer
+absI v = toInteger (v @ (0 : [8]))
+redI : Poly16 -> Bit
+redI v = v @ (0 : [8]) == 0
+dUI : [352]Byte -> Integer
+dUI x = toInteger (x @ (0 : [9]))
+dVI : [160]Byte -> Integer
+dVI x = toInteger (x @ (0 : [8]))
+nttSI : Integer -> Integer
+nttSI x = x
+invSI : Integer -> Integer
+invSI x = x
+dotSI : [4]Integer -> [4]Integer -> Integer
+dotSI a b = a @ (0 : [2])
+subSI : Integer -> Integer -> Integer
+subSI a b = a
+encSI : Integer -> [32]Byte
+encSI x = fromInteger x
+
+primsDI : PrimsD Integer
+primsDI = { absP = absI, red = redI, dU = dUI, dV = dVI, nttS = nttSI, invS = invSI
+          , dotS = dotSI, subS = subSI, encS = encSI }
+
+primsDZ : PrimsD ([256](Z q))
+primsDZ = { absP = toSpecV, red = reduced
+          , dU = \x -> map SP::Decompress`{11} (SP::ByteDecode`{11} x)
+          , dV = \x -> map SP::Decompress`{5} (SP::ByteDecode`{5} x)
+          , nttS = SpecNTT::NTT, invS = SpecNTT::NTTInv, dotS = SpecNTT::dotVecVec
+          , subS = \a b -> a - b
+          , encS = \w -> SP::ByteEncode`{1} (map SP::Compress`{1} w) }
+
+// At primsDZ the abstract spec is decSpecR (SAW, primitives uninterpreted).
+property decSpecPZ sh c = decSpecP primsDZ sh c == decSpecR sh c
+
+// The Z q instances of the glue's hypotheses, each for every input.
+decFu : [352]Byte -> Bit
+decFu x = (toSpecV (dcmp11v x) == primsDZ.dU x) && reduced (dcmp11v x)
+decFv : [160]Byte -> Bit
+decFv x = (toSpecV (dcmp5v x) == primsDZ.dV x) && reduced (dcmp5v x)
+decFsub : Poly16 -> Poly16 -> Bit
+decFsub a b = (reduced a && reduced b && and (zipWith subFact a b)) ==>
+    (reduced (subPoly a b) && (toSpecV (subPoly a b) == toSpecV a - toSpecV b))
+decFenc : Poly16 -> Bit
+decFenc w = (reduced w && all cmp1Fact w) ==> (encM1 w == primsDZ.encS (toSpecV w))
+
+decFuH : [352]Byte -> Bit
+decFuH x = and [ decomp11Fact y | y <- SP::ByteDecode`{11} x ] ==> decFu x
+decFvH : [160]Byte -> Bit
+decFvH x = and [ decomp5Fact y | y <- SP::ByteDecode`{5} x ] ==> decFv x
+
+// The NTT and inner-product facts, at toSpecV (a1_ntt_math.saw proves the
+// NTT pair with Layers' toSpec; toSpecVOk bridges; Mult.cry innerSpec is
+// innerFact with Mult's toSpec, the same function).
+nttFact : Poly16 -> Bit
+nttFact v = reduced v ==> (reduced (ntt v) && (toSpecV (ntt v) == SpecNTT::NTT (toSpecV v)))
+invFact : Poly16 -> Bit
+invFact v = reduced v ==> (reduced (invNtt v) && (toSpecV (invNtt v) == SpecNTT::NTTInv (toSpecV v)))
+innerFact : [4]Poly16 -> [4]Poly16 -> Bit
+innerFact ls rs = (all reduced ls && all reduced rs) ==>
+    (reduced out && (toSpecV out == SpecNTT::dotVecVec (map toSpecV ls) (map toSpecV rs)))
+  where out = innerM ls rs
+
+// Random and worst-case checks of the assembled relation (no hypotheses).
+canonize : [256][12] -> Poly16
+canonize v = [ zext x % 3329 | x <- v ]
+decSpecCheck : [4][256][12] -> [1568]Byte -> Bit
+decSpecCheck s c = decM s' c == KP::DecryptS (map toSpecV s') c
+  where s' = map canonize s
+property decRandom s c = decSpecCheck s c
+
+/* ---------- encrypt_cpa ---------- */
+
+// scalar_decode_decompress_add(v, msg): v[i] = reduce_once(v[i] + 1665)
+// when bit i of msg is set (LSB first), else reduce_once(v[i]).
+ddAdd : Poly16 -> [32]Byte -> Poly16
+ddAdd v msg = [ reduce_once (x + (if b then 1665 else 0)) | x <- v | b <- bits ]
+  where bits = join [ reverse byte | byte <- msg ]
+
+encU1 : Poly16 -> [352]Byte
+encU1 u = encodeD`{11} (map (\x -> compressC x 11) u)
+encV1 : Poly16 -> [160]Byte
+encV1 v = encodeD`{5} (map (\x -> compressC x 5) v)
+
+// noise r c = cbdMirror (prf2 (r # [c])) (a1_Sample.cry), named here so
+// the glue keeps it uninterpreted.
+noiseE : [32]Byte -> [8] -> Poly16
+noiseE r c = noise r c
+
+// gencbd_vector_ntt(out, cbd_2, &c, seed, 4): out[i] = ntt (noise seed (c + i)).
+noiseNtt : [32]Byte -> [8] -> [4]Poly16
+noiseNtt seed c = [ ntt (noiseE seed (c + i)) | i <- [0 .. 3] ]
+
+// matrix_mult_intt_generic(u, m, y, 4): u[i] = invNtt (innerM (row i of m) y).
+mulIntt : [16]Poly16 -> [4]Poly16 -> [4]Poly16
+mulIntt mm y = [ invNtt (innerM row y) | row <- split`{4} mm ]
+
+// The PRF counter of e2 (FIPS 203 Algorithm 14 step 17: N = 2k).
+encE2Nonce : [8]
+encE2Nonce = 8
+
+// encrypt_cpa(out, msg, r, tmp, ctx, key) with key->t = t, key->m = mm.
+encM : [4]Poly16 -> [16]Poly16 -> [32]Byte -> [32]Byte -> [1568]Byte
+encM t mm msg r = join (map encU1 u1) # encV1 v2
+  where
+    y = noiseNtt r 0
+    v0 = invNtt (innerM t y)
+    u0 = mulIntt mm y
+    u1 = zipWith addPoly u0 [ noiseE r (4 + i) | i <- [0 .. 3] ]
+    v1 = addPoly v0 (noiseE r encE2Nonce)
+    v2 = ddAdd v1 msg
+
+// The spec's matrix from OpenSSL's: key->m[4 i + j] is A_hat[j][i].
+aHatOf : [16]Poly16 -> [4][4][256](Z q)
+aHatOf mm = [ [ toSpecV (mm @ (4 * j + i)) | j <- [0 .. 3 : [8]] ] | i <- [0 .. 3 : [8]] ]
+
+// FIPS 203 Algorithm 14 restated (encSpecROk: equal to EncryptT, the
+// primitives uninterpreted).
+encSpecR : [4][256](Z q) -> [4][4][256](Z q) -> [32]Byte -> [32]Byte -> [1568]Byte
+encSpecR th ah msg r = join [ SP::ByteEncode`{11} (map SP::Compress`{11} ui) | ui <- u ]
+                       # SP::ByteEncode`{5} (map SP::Compress`{5} v)
+  where
+    yS = [ SS::SamplePolyCBD`{2} (SS::PRF`{2} r n) | n <- [0 .. 3] ]
+    e1S = [ SS::SamplePolyCBD`{2} (SS::PRF`{2} r n) | n <- [4 .. 7] ]
+    e2S = SS::SamplePolyCBD`{2} (SS::PRF`{2} r 8)
+    yh = map SpecNTT::NTT yS
+    u = [ SpecNTT::NTTInv (SpecNTT::dotVecVec row yh) + e | row <- transpose ah | e <- e1S ]
+    mu = map SP::Decompress`{1} (SP::ByteDecode`{1} msg)
+    v = (SpecNTT::NTTInv (SpecNTT::dotVecVec th yh) + e2S) + mu
+property encSpecROk th ah msg r = KP::EncryptT th ah msg r == encSpecR th ah msg r
+
+encSpecCheck : [4][256][12] -> [16][256][12] -> [32]Byte -> [32]Byte -> Bit
+encSpecCheck t mm msg r = encM t' mm' msg r == KP::EncryptT (map toSpecV t') (aHatOf mm') msg r
+  where
+    t' = map canonize t
+    mm' = map canonize mm
+property encRandom t mm msg r = encSpecCheck t mm msg r
+
+/* ---------- the encrypt glue, abstract form ---------- */
+
+type PrimsE p = { absP : Poly16 -> p, red : Poly16 -> Bit, noiseS : [32]Byte -> [8] -> p
+                , nttS : p -> p, invS : p -> p, dotS : [4]p -> [4]p -> p, addS : p -> p -> p
+                , muS : [32]Byte -> p, encUS : p -> [352]Byte, encVS : p -> [160]Byte }
+
+encSpecP : {p} PrimsE p -> [4]p -> [4][4]p -> [32]Byte -> [32]Byte -> [1568]Byte
+encSpecP P th ah msg r = join [ P.encUS ui | ui <- u ] # P.encVS v
+  where
+    yh = [ P.nttS (P.noiseS r n) | n <- [0 .. 3] ]
+    u = [ P.addS (P.invS (P.dotS row yh)) (P.noiseS r (4 + i)) | row <- transpose ah | i <- [0 .. 3] ]
+    v = P.addS (P.addS (P.invS (P.dotS th yh)) (P.noiseS r 8)) (P.muS msg)
+
+aHatP : {p} PrimsE p -> [16]Poly16 -> [4][4]p
+aHatP P mm = [ [ P.absP (mm @ (4 * j + i)) | j <- [0 .. 3 : [8]] ] | i <- [0 .. 3 : [8]] ]
+
+encGlueP : {p} (Eq p) => PrimsE p -> [4]Poly16 -> [16]Poly16 -> [32]Byte -> [32]Byte -> Bit
+encGlueP P t mm msg r = (all P.red t && all P.red mm && hyps) ==>
+                        (encM t mm msg r == encSpecP P (map P.absP t) (aHatP P mm) msg r)
+  where
+    ys = [ noiseE r n | n <- [0 .. 3] ]
+    y = noiseNtt r 0
+    ipT = innerM t y
+    rows = split`{4} mm : [4][4]Poly16
+    ipR = [ innerM row y | row <- rows ]
+    u0 = mulIntt mm y
+    e1 = [ noiseE r (4 + i) | i <- [0 .. 3] ]
+    u1 = zipWith addPoly u0 e1
+    v0 = invNtt ipT
+    v1 = addPoly v0 (noiseE r 8)
+    v2 = ddAdd v1 msg
+    fnoise n = (P.absP (noiseE r n) == P.noiseS r n) && P.red (noiseE r n)
+    fntt v = P.red v ==> (P.red (ntt v) && (P.absP (ntt v) == P.nttS (P.absP v)))
+    finv v = P.red v ==> (P.red (invNtt v) && (P.absP (invNtt v) == P.invS (P.absP v)))
+    finner ls = (all P.red ls && all P.red y) ==>
+                (P.red (innerM ls y) && (P.absP (innerM ls y) == P.dotS (map P.absP ls) (map P.absP y)))
+    fadd a b = (P.red a && P.red b) ==> (P.red (addPoly a b) && (P.absP (addPoly a b) == P.addS (P.absP a) (P.absP b)))
+    fdd v = P.red v ==> (P.red (ddAdd v msg) && (P.absP (ddAdd v msg) == P.addS (P.absP v) (P.muS msg)))
+    fencU u = P.red u ==> (encU1 u == P.encUS (P.absP u))
+    fencV v = P.red v ==> (encV1 v == P.encVS (P.absP v))
+    hyps = and [ fnoise n | n <- [0 .. 8] ]
+        && all fntt ys
+        && finner t && all finner rows
+        && finv ipT && all finv ipR
+        && and (zipWith fadd u0 e1) && fadd v0 (noiseE r 8)
+        && fdd v1
+        && all fencU u1 && fencV v2
+
+noiseSI : [32]Byte -> [8] -> Integer
+noiseSI r n = toInteger n
+addSI : Integer -> Integer -> Integer
+addSI a b = a
+muSI : [32]Byte -> Integer
+muSI m = toInteger (m @ (0 : [5]))
+encUSI : Integer -> [352]Byte
+encUSI x = fromInteger x
+encVSI : Integer -> [160]Byte
+encVSI x = fromInteger x
+
+primsEI : PrimsE Integer
+primsEI = { absP = absI, red = redI, noiseS = noiseSI, nttS = nttSI, invS = invSI, dotS = dotSI
+          , addS = addSI, muS = muSI, encUS = encUSI, encVS = encVSI }
+
+primsEZ : PrimsE ([256](Z q))
+primsEZ = { absP = toSpecV, red = reduced
+          , noiseS = \r n -> SS::SamplePolyCBD`{2} (SS::PRF`{2} r n)
+          , nttS = SpecNTT::NTT, invS = SpecNTT::NTTInv, dotS = SpecNTT::dotVecVec
+          , addS = \a b -> a + b
+          , muS = \msg -> map SP::Decompress`{1} (SP::ByteDecode`{1} msg)
+          , encUS = \w -> SP::ByteEncode`{11} (map SP::Compress`{11} w)
+          , encVS = \w -> SP::ByteEncode`{5} (map SP::Compress`{5} w) }
+
+// At primsEZ the abstract spec is encSpecR (SAW, primitives uninterpreted),
+// with the matrix in the spec's orientation.
+property encSpecPZ th (mm : [16]Poly16) msg r =
+    encSpecP primsEZ th (aHatP primsEZ mm) msg r == encSpecR th (aHatOf mm) msg r
+
+// Per-coefficient facts for the encrypt glue.
+addFact : [16] -> [16] -> Bit
+addFact x y = ((x < 3329) && (y < 3329)) ==> ((toZ16 r == toZ16 x + toZ16 y) && (r < 3329))
+  where r = reduce_once (x + y)
+ddFact : [16] -> Bit -> Bit
+ddFact x b = (x < 3329) ==> ((toZ16 r == toZ16 x + SP::Decompress`{1} [b]) && (r < 3329))
+  where r = reduce_once (x + (if b then 1665 else 0))
+cmp11Fact : [16] -> Bit
+cmp11Fact x = (x < 3329) ==> (compressC x 11 == zext (SP::Compress`{11} (toZ16 x)))
+cmp5Fact : [16] -> Bit
+cmp5Fact x = (x < 3329) ==> (compressC x 5 == zext (SP::Compress`{5} (toZ16 x)))
+property addOkSlice (h : [2]) (xl : [10]) (y : [12]) = addFact (zext (h # xl)) (zext y)
+property ddOk (x : [12]) b = ddFact (zext x) b
+property cmp11Ok (x : [12]) = cmp11Fact (zext x)
+property cmp5Ok (x : [12]) = cmp5Fact (zext x)
+
+// The Z q instances of the encrypt glue's hypotheses.
+encFadd : Poly16 -> Poly16 -> Bit
+encFadd a b = (reduced a && reduced b && and (zipWith addFact a b)) ==>
+    (reduced (addPoly a b) && (toSpecV (addPoly a b) == toSpecV a + toSpecV b))
+encFdd : Poly16 -> [32]Byte -> Bit
+encFdd v msg = (reduced v && and (zipWith ddFact v bits)) ==>
+    (reduced (ddAdd v msg) && (toSpecV (ddAdd v msg) == toSpecV v + primsEZ.muS msg))
+  where bits = join [ reverse byte | byte <- msg ]
+encFencU : Poly16 -> Bit
+encFencU u = (reduced u && all cmp11Fact u) ==> (encU1 u == primsEZ.encUS (toSpecV u))
+encFencV : Poly16 -> Bit
+encFencV v = (reduced v && all cmp5Fact v) ==> (encV1 v == primsEZ.encVS (toSpecV v))
+// noiseE r n = cbdMirror (prf2 (r # [n])); with the CBD link (a1_Sample.cry
+// cbdBitsOk, cbdCoeff, cbdSpecOk, cbdRange) this is the spec's noise.
+cbdFact : [128]Byte -> Bit
+cbdFact b = (toSpecV (cbdMirror b) == SS::SamplePolyCBD`{2} b) && reduced (cbdMirror b)
+encFnoise : [32]Byte -> [8] -> Bit
+encFnoise r n = cbdFact (prf2 (r # [n])) ==>
+    ((toSpecV (noiseE r n) == primsEZ.noiseS r n) && reduced (noiseE r n))
+
+/* ---------- scalar_encode(out, s, 12) on every input ---------- */
+
+// The C packs element i at bit 12 i of a little-endian bit string with a
+// 64-bit accumulator: an element's bits above 12 overlap the next field,
+// except where a field ends exactly on a 64-bit word (i = 15 mod 16), where
+// they are dropped. For reduced inputs this is ByteEncode12 (encode12AnyOk).
+encode12Any : Poly16 -> [384]Byte
+encode12Any s = reverse (split acc)
+  where
+    s' = [ if (i % 16) == 15 then x && 0x0fff else x | x <- s | i <- [0 .. 255 : [8]] ]
+    acc = foldl (||) zero [ (zext x : [3072]) << (12 * (zext i : [12])) | x <- s' | i <- [0 .. 255 : [8]] ]
+
+property encode12AnyOk s = reduced s ==> encode12Any s == encode12bv s
+
+/* ---------- genkey (K-PKE.KeyGen inlined) ---------- */
+
+// matrix_mult_transpose_add_generic(t, m, s, 4):
+// t[i] = multAdd(... multAdd(t[i], m[i], s[0]) ..., m[12 + i], s[3]).
+transposeAdd : [4]Poly16 -> [16]Poly16 -> [4]Poly16 -> [4]Poly16
+transposeAdd t0 mm s =
+    [ foldl (\acc j -> multAddM acc (mm @ (4 * j + i)) (s @ j)) (t0 @ i) [0 .. 3 : [8]]
+    | i <- [0 .. 3 : [8]] ]
+
+// genkey's values for seed d || z: rho, sigma from G(d || 4), the matrix
+// key->m (entry (m0[4 i + j]) (rho || i || j)), s, t and the encoded
+// public key.
+keyRho : [32]Byte -> [32]Byte
+keyRho d = take (hashG (d # [4]))
+keySigma : [32]Byte -> [32]Byte
+keySigma d = drop (hashG (d # [4]))
+keyMat : [16]Poly16 -> [32]Byte -> [16]Poly16
+keyMat m0 rho = [ entry (m0 @ (4 * i + j)) (rho # [i, j]) | i <- [0 .. 3 : [8]], j <- [0 .. 3 : [8]] ]
+keyS : [32]Byte -> [4]Poly16
+keyS sigma = noiseNtt sigma 0
+keyT : [16]Poly16 -> [32]Byte -> [4]Poly16
+keyT mm sigma = transposeAdd (noiseNtt sigma 4) mm (keyS sigma)
+keyPub : [4]Poly16 -> [32]Byte -> [1568]Byte
+keyPub t rho = join (map encode12Any t) # rho
+
+// The precondition: every matrix entry is filled by its first K blocks.
+genFills : [32]Byte -> Bit
+genFills d = and [ entryFills (keyRho d # [i, j]) | i <- [0 .. 3], j <- [0 .. 3] ]
+
+// K-PKE.KeyGen with sample = the C's own matrix: A_hat[i][j] =
+// sample (rho || j || i) = toSpecV (mm[4 j + i]) (sampleFrom ignores the
+// seed bytes; the C's key->m is filled from the same rho, keyMat).
+sampleFrom : [16]Poly16 -> [34]Byte -> [256](Z q)
+sampleFrom mm B = toSpecV (mm @ (4 * (B @ 32) + (B @ 33)))
+
+/* ---------- the keygen glue, abstract form ---------- */
+
+type PrimsK p = { absP : Poly16 -> p, red : Poly16 -> Bit, noiseS : [32]Byte -> [8] -> p
+                , nttS : p -> p, mulS : p -> p -> p, addS : p -> p -> p, zeroS : p
+                , dotS : [4]p -> [4]p -> p, enc12S : p -> [384]Byte }
+
+// FIPS 203 Algorithm 13 steps 8-19 for a given A_hat and sigma.
+keySpecP : {p} PrimsK p -> [4][4]p -> [32]Byte -> ([4]p, [4]p)
+keySpecP P ah sigma = (sh, th)
+  where
+    sh = [ P.nttS (P.noiseS sigma n) | n <- [0 .. 3] ]
+    eh = [ P.nttS (P.noiseS sigma n) | n <- [4 .. 7] ]
+    th = [ P.addS (P.dotS row sh) e | row <- ah | e <- eh ]
+
+aHatK : {p} PrimsK p -> [16]Poly16 -> [4][4]p
+aHatK P mm = [ [ P.absP (mm @ (4 * j + i)) | j <- [0 .. 3 : [8]] ] | i <- [0 .. 3 : [8]] ]
+
+keyGlueP : {p} (Eq p) => PrimsK p -> [16]Poly16 -> [32]Byte -> Bit
+keyGlueP P mm sigma = (all P.red mm && hyps) ==>
+    ((map P.absP s == sh) && (map P.absP t == th) && all P.red t
+     && (join (map encode12Any t) == join (map P.enc12S th)))
+  where
+    (sh, th) = keySpecP P (aHatK P mm) sigma
+    ns = [ noiseE sigma n | n <- [0 .. 7] ]
+    s = keyS sigma
+    e = noiseNtt sigma 4
+    t = transposeAdd e mm s
+    // the partial sums of row i: accs i @ k after k multiply-adds
+    accs i = scanl (\a j -> multAddM a (mm @ (4 * j + i)) (s @ j)) (e @ i) [0 .. 3 : [8]]
+    acc i k = accs i @ (k : [8])
+    fnoise n = (P.absP (noiseE sigma n) == P.noiseS sigma n) && P.red (noiseE sigma n)
+    fntt v = P.red v ==> (P.red (ntt v) && (P.absP (ntt v) == P.nttS (P.absP v)))
+    fmadd c a b = (P.red c && P.red a && P.red b) ==>
+        (P.red (multAddM c a b) && (P.absP (multAddM c a b) == P.addS (P.absP c) (P.mulS (P.absP a) (P.absP b))))
+    // dotVecVec is a left fold of addS from zeroS (cryptol-specs: sum (zipWith (×)))
+    fdot row = P.dotS row (map P.absP s) ==
+        foldl P.addS P.zeroS (zipWith P.mulS row (map P.absP s))
+    // reassociation: ((e + p0) + p1) + ... == (((0 + p0) + p1) + ...) + e
+    freas ev ps = foldl P.addS ev ps == P.addS (foldl P.addS P.zeroS ps) ev
+    fenc v = P.red v ==> (encode12Any v == P.enc12S (P.absP v))
+    rowFacts i = fmadd (acc i 0) (mm @ (4 * 0 + i)) (s @ 0) && fmadd (acc i 1) (mm @ (4 * 1 + i)) (s @ 1)
+              && fmadd (acc i 2) (mm @ (4 * 2 + i)) (s @ 2) && fmadd (acc i 3) (mm @ (4 * 3 + i)) (s @ 3)
+              && fdot ((aHatK P mm) @ i)
+              && freas (P.absP (e @ i)) (zipWith P.mulS ((aHatK P mm) @ i) (map P.absP s))
+    hyps = and [ fnoise n | n <- [0 .. 7] ] && all fntt ns
+        && and [ rowFacts i | i <- [0 .. 3 : [8]] ]
+        && all fenc t
+
+mulSI : Integer -> Integer -> Integer
+mulSI a b = a
+zeroSI : Integer
+zeroSI = 0
+enc12SI : Integer -> [384]Byte
+enc12SI x = fromInteger x
+
+primsKI : PrimsK Integer
+primsKI = { absP = absI, red = redI, noiseS = noiseSI, nttS = nttSI, mulS = mulSI, addS = addSI
+          , zeroS = zeroSI, dotS = dotSI, enc12S = enc12SI }
+
+primsKZ : PrimsK ([256](Z q))
+primsKZ = { absP = toSpecV, red = reduced
+          , noiseS = \r n -> SS::SamplePolyCBD`{2} (SS::PRF`{2} r n)
+          , nttS = SpecNTT::NTT, mulS = SpecNTT::MultiplyNTTs, addS = \a b -> a + b, zeroS = zero
+          , dotS = SpecNTT::dotVecVec, enc12S = SP::ByteEncode12 }
+
+// FIPS 203 Algorithm 13 restated (keySpecROk: equal to KeyGenX, the
+// primitives uninterpreted): (ek, dk) from rho, sigma and A_hat.
+keySpecR : [32]Byte -> ([34]Byte -> [256](Z q)) -> [32]Byte -> ([1568]Byte, [1536]Byte)
+keySpecR d sample sigma0 = (join (map SP::ByteEncode12 th) # rho, join (map SP::ByteEncode12 sh))
+  where
+    (rho, sigma) = SS::G (d # [4])
+    ah = [ [ sample (rho # [j] # [i]) | j <- [0 .. 3] ] | i <- [0 .. 3] ]
+    (sh, th) = keySpecP primsKZ ah sigma
+property keySpecROk d sample = KP::KeyGenX sample d == keySpecR d sample zero
+
+// The Z q facts specific to keygen.
+keyFdot : [4][256](Z q) -> [4][256](Z q) -> Bit
+keyFdot row s = SpecNTT::dotVecVec row s == foldl (+) zero (zipWith SpecNTT::MultiplyNTTs row s)
+keyFreas : [256](Z q) -> [4][256](Z q) -> Bit
+keyFreas ev ps = foldl (+) ev ps == foldl (+) zero ps + ev
+keyFenc : Poly16 -> Bit
+keyFenc v = reduced v ==> (encode12Any v == SP::ByteEncode12 (toSpecV v))
+
+// Mult.cry multAddSpec at toSpecV (a1_mult.saw: Integer glue; run.sh
+// checks multAddSpecCheck).
+maddFact : Poly16 -> Poly16 -> Poly16 -> Bit
+maddFact c a b = (reduced c && reduced a && reduced b) ==>
+    (reduced out && (toSpecV out == toSpecV c + SpecNTT::MultiplyNTTs (toSpecV a) (toSpecV b)))
+  where out = multAddM c a b
+
+keySpecCheck : [16][256][12] -> [32]Byte -> Bit
+keySpecCheck mm d = (keyPub t (keyRho d), join (map encode12bv s))
+                    == KP::KeyGenX (sampleFrom mm') d
+  where
+    mm' = map canonize mm
+    s = keyS (keySigma d)
+    t = keyT mm' (keySigma d)
+property keyRandom mm d = keySpecCheck mm d
+
+// keySpecROk for an uninterpreted sampler (SAW cannot quantify over a
+// function; with sampleU uninterpreted the proof holds for every sampler).
+sampleU : [34]Byte -> [256](Z q)
+sampleU B = zero
+property keySpecROkU d = keySpecROk d sampleU

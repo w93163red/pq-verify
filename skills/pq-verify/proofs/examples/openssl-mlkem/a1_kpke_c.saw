@@ -1,0 +1,365 @@
+// C-level half of a1_kpke.saw: each K-PKE function equal to its mirror,
+// every callee replaced by its override. Needs m, reduce_ov,
+// reduce_once_ov, ntt_c and invntt_c (a1_ntt.saw, or the assumed copies in
+// a1_kpke_assumed.saw for mutant runs) and the imports of a1_kpke.saw.
+
+let kpke_solver fns = w4_unint_z3 fns;
+let poly16 name = llvm_fresh_var name (llvm_array 256 i16);
+let vec4 name = llvm_fresh_var name (llvm_array 4 (llvm_array 256 i16));
+let ptr_to v = do { p <- llvm_alloc scalar_t; llvm_points_to p (scalar_val v); return p; };
+let ro_ptr_to v = do { p <- llvm_alloc_readonly scalar_t; llvm_points_to p (scalar_val v); return p; };
+let vec_ptr ro v = do {
+    p <- if ro then llvm_alloc_readonly (llvm_array 4 scalar_t) else llvm_alloc (llvm_array 4 scalar_t);
+    llvm_points_to_untyped p (llvm_term v);
+    return p;
+};
+let i32c kk = llvm_term {{ `kk : [32] }};
+
+// --- leaves: base multiplication (spec text of a1_mult.saw)
+print "step: kpke leaves (mult)";
+mult_ov <- leaf "scalar_mult_generic" [reduce_ov] (do {
+    a <- poly16 "a";
+    ap <- ro_ptr_to a;
+    b <- poly16 "b";
+    bp <- ro_ptr_to b;
+    out <- llvm_alloc scalar_t;
+    llvm_execute_func [out, ap, bp];
+    llvm_points_to out (scalar_val {{ multM a b }});
+}) (w4_unint_z3 ["reduce"]);
+mult_add_ov <- leaf "scalar_mult_add_generic" [reduce_ov] (do {
+    c <- poly16 "c";
+    out <- ptr_to c;
+    a <- poly16 "a";
+    ap <- ro_ptr_to a;
+    b <- poly16 "b";
+    bp <- ro_ptr_to b;
+    llvm_execute_func [out, ap, bp];
+    llvm_points_to out (scalar_val {{ multAddM c a b }});
+}) (w4_unint_z3 ["reduce"]);
+// a1_mult.saw binds the two vectors element by element (v @ i); as an
+// override that form does not match a caller's memory, so each vector is
+// one fresh variable here (composition rule: one points-to per variable).
+inner_ov <- leaf "inner_product_generic" [mult_ov, mult_add_ov] (do {
+    xs <- vec4 "as";
+    xp <- vec_ptr true xs;
+    ys <- vec4 "bs";
+    yp <- vec_ptr true ys;
+    out <- llvm_alloc scalar_t;
+    llvm_execute_func [out, xp, yp, i32c 4];
+    llvm_points_to out (scalar_val {{ innerM xs ys }});
+}) (w4_unint_z3 ["multM", "multAddM"]);
+
+// --- leaves: codecs and compression (spec text of a1_codec.saw and
+// a1_compress.saw; scalar_compress / scalar_decompress are proved here for
+// every input, which the element mirrors allow, and scalar_compress also
+// states that its output fits in d bits, the precondition of scalar_encode)
+print "step: kpke leaves (codec, compress)";
+let decode_spec bits nbytes post = do {
+    b <- llvm_fresh_var "b" (bytes nbytes);
+    bp <- llvm_alloc_readonly (bytes nbytes);
+    llvm_points_to bp (llvm_term b);
+    out <- llvm_alloc scalar_t;
+    llvm_execute_func [out, bp, llvm_term {{ `bits : [32] }}];
+    llvm_points_to out (scalar_val {{ post b }});
+};
+dec11_ov <- leaf "scalar_decode" [] (decode_spec 11 352 {{ decodeD`{11} }}) z3;
+dec5_ov <- leaf "scalar_decode" [] (decode_spec 5 160 {{ decodeD`{5} }}) z3;
+enc1_ov <- leaf "scalar_encode_1" [] (do {
+    s <- poly16 "s";
+    llvm_precond {{ fitsBits`{1} s }};
+    sp <- ro_ptr_to s;
+    out <- llvm_alloc (bytes 32);
+    llvm_execute_func [out, sp];
+    llvm_points_to out (llvm_term {{ encodeD`{1} s }});
+}) z3;
+let elem_spec bits f = do {
+    x <- llvm_fresh_var "x" i16;
+    llvm_execute_func [llvm_term x, llvm_term {{ `bits : [32] }}];
+    llvm_return (llvm_term {{ f x `bits }});
+};
+let scalar_spec bits f fits = do {
+    s <- poly16 "s";
+    p <- ptr_to s;
+    llvm_execute_func [p, llvm_term {{ `bits : [32] }}];
+    llvm_points_to p (scalar_val {{ map (\x -> f x `bits) s }});
+    if fits then llvm_postcond {{ fitsBits`{bits} (map (\x -> f x `bits) s) }} else return ();
+};
+let cmp_ovs d = do {
+    c <- leaf "compress" [] (elem_spec d {{ compressC }}) z3;
+    leaf "scalar_compress" [c] (scalar_spec d {{ compressC }} true) w4;
+};
+let dcmp_ovs d = do {
+    c <- leaf "decompress" [] (elem_spec d {{ decompressC }}) z3;
+    leaf "scalar_decompress" [c] (scalar_spec d {{ decompressC }} false)
+        (w4_unint_z3 ["decompressC"]);
+};
+scmp1_ov <- cmp_ovs 1;
+sdcmp5_ov <- dcmp_ovs 5;
+sdcmp11_ov <- dcmp_ovs 11;
+
+// --- new: scalar_sub == subPoly, every input
+print "step: scalar_sub";
+sub_ov <- llvm_verify m "scalar_sub" [reduce_once_ov] false (do {
+    a <- poly16 "a";
+    ap <- ptr_to a;
+    b <- poly16 "b";
+    bp <- ro_ptr_to b;
+    llvm_execute_func [ap, bp];
+    llvm_points_to ap (scalar_val {{ subPoly a b }});
+}) (w4_unint_z3 ["reduce_once"]);
+
+// --- vector_decode_decompress_ntt(u, c1, 11, 4) == decU c1
+print "step: vector_decode_decompress_ntt";
+vddn_ov <- llvm_verify m "vector_decode_decompress_ntt" [dec11_ov, sdcmp11_ov, ntt_c] false (do {
+    u <- llvm_alloc (llvm_array 4 scalar_t);
+    c <- llvm_fresh_var "c1" (bytes 1408);
+    cp <- llvm_alloc_readonly (bytes 1408);
+    llvm_points_to cp (llvm_term c);
+    llvm_execute_func [u, cp, i32c 11, i32c 4];
+    llvm_points_to_untyped u (llvm_term {{ decU c }});
+}) (kpke_solver ["decodeD", "decompressC", "ntt"]);
+
+// --- decrypt_cpa(out, ctext, u, key) == decM (key->s) ctext
+print "step: decrypt_cpa == decM";
+let dec_ovs = concat [vddn_ov, dec5_ov, sdcmp5_ov, inner_ov, invntt_c, sub_ov, scmp1_ov, enc1_ov] cleanse_ovs;
+decrypt_ov <- llvm_verify m "decrypt_cpa" dec_ovs false (do {
+    out <- llvm_alloc (bytes 32);
+    c <- llvm_fresh_var "c" (bytes 1568);
+    cp <- llvm_alloc_readonly (bytes 1568);
+    llvm_points_to cp (llvm_term c);
+    u <- llvm_alloc (llvm_array 4 scalar_t);
+    s <- vec4 "s";
+    sp <- vec_ptr true s;
+    key <- key_with false [(10, sp)];
+    llvm_execute_func [out, cp, u, key];
+    llvm_points_to out (llvm_term {{ decM s c }});
+    llvm_points_to_untyped u (llvm_term {{ decU (take`{1408} c) }});
+}) (kpke_solver ["decU", "decodeD", "encodeD", "decompressC", "compressC", "ntt", "invNtt",
+                 "innerM", "subPoly"]);
+
+
+// --- noise (spec text of a1_sample_specs.saw, proved again on this load)
+print "step: kpke leaves (noise)";
+prf_ov <- llvm_verify m "prf" evp_ovs false prf_spec (w4_unint_z3 ["prf2"]);
+cbd_ov <- llvm_verify m "cbd_2" (concat [prf_ov] cleanse_ovs) false cbd_spec (w4_unint_bitwuzla ["prf2"]);
+gencbd_ov <- llvm_verify m "gencbd_vector" (concat [cbd_ov] cleanse_ovs) false gencbd_spec
+    (w4_unint_z3 ["cbdMirror", "prf2"]);
+
+// gencbd_vector_ntt(out, cbd, &counter, seed, 4, ctx, key) with cbd = cbd_2,
+// passed as a function pointer (genkey and encrypt_cpa pick it at run time
+// from vinfo->evp_type; for ML-KEM-1024 it is cbd_2).
+print "step: gencbd_vector_ntt";
+gencbd_ntt_ov <- llvm_verify m "gencbd_vector_ntt" (concat [cbd_ov, ntt_c] cleanse_ovs) false (do {
+    out <- llvm_alloc (llvm_array 4 scalar_t);
+    c <- llvm_fresh_var "counter" i8;
+    cp <- llvm_alloc i8;
+    llvm_points_to cp (llvm_term c);
+    seed <- llvm_fresh_var "seed" (bytes 32);
+    sp <- llvm_alloc_readonly (bytes 32);
+    llvm_points_to sp (llvm_term seed);
+    ctx <- llvm_alloc ctx_t;
+    key <- key_with false [];
+    llvm_execute_func [out, llvm_global "cbd_2", cp, sp, i32c 4, ctx, key];
+    llvm_points_to_untyped out (llvm_term {{ noiseNtt seed c }});
+    llvm_points_to cp (llvm_term {{ c + 4 }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake256 2 0 (seed # [c + 3] # zero) }});
+    ret1;
+}) (kpke_solver ["cbdMirror", "prf2", "ntt"]);
+
+// --- encrypt_cpa leaves
+print "step: kpke leaves (encrypt)";
+add_ov <- llvm_verify m "scalar_add" [reduce_once_ov] false (do {
+    a <- poly16 "a";
+    ap <- ptr_to a;
+    b <- poly16 "b";
+    bp <- ro_ptr_to b;
+    llvm_execute_func [ap, bp];
+    llvm_points_to ap (scalar_val {{ addPoly a b }});
+}) (w4_unint_z3 ["reduce_once"]);
+vadd_ov <- llvm_verify m "vector_add" [add_ov] false (do {
+    a <- vec4 "a";
+    ap <- vec_ptr false a;
+    b <- vec4 "b";
+    bp <- vec_ptr true b;
+    llvm_execute_func [ap, bp, i32c 4];
+    llvm_points_to_untyped ap (llvm_term {{ zipWith addPoly a b }});
+}) (w4_unint_z3 ["addPoly"]);
+scmp5_ov <- cmp_ovs 5;
+scmp11_ov <- cmp_ovs 11;
+vcmp11_ov <- llvm_verify m "vector_compress" [scmp11_ov] false (do {
+    a <- vec4 "a";
+    ap <- vec_ptr false a;
+    llvm_execute_func [ap, i32c 11, i32c 4];
+    let r = {{ map (map (\x -> compressC x 11)) a }};
+    llvm_points_to_untyped ap (llvm_term r);
+    llvm_postcond {{ all fitsBits`{11} r }};
+}) (w4_unint_z3 ["compressC"]);
+let encode_spec bits nbytes = do {
+    s <- poly16 "s";
+    llvm_precond {{ fitsBits`{bits} s }};
+    sp <- ro_ptr_to s;
+    out <- llvm_alloc (bytes nbytes);
+    llvm_execute_func [out, sp, llvm_term {{ `bits : [32] }}];
+    llvm_points_to out (llvm_term {{ encodeD`{bits} s }});
+};
+enc5_ov <- leaf "scalar_encode" [] (encode_spec 5 160) z3;
+enc11_ov <- leaf "scalar_encode" [] (encode_spec 11 352) z3;
+venc11_ov <- llvm_verify m "vector_encode" [enc11_ov] false (do {
+    a <- vec4 "a";
+    llvm_precond {{ all fitsBits`{11} a }};
+    ap <- vec_ptr true a;
+    out <- llvm_alloc (bytes 1408);
+    llvm_execute_func [out, ap, i32c 11, i32c 4];
+    llvm_points_to out (llvm_term {{ join (map encodeD`{11} a) }});
+}) (w4_unint_z3 ["encodeD"]);
+ddadd_ov <- llvm_verify m "scalar_decode_decompress_add" [reduce_once_ov] false (do {
+    v <- poly16 "v";
+    vp <- ptr_to v;
+    msg <- llvm_fresh_var "msg" (bytes 32);
+    mp <- llvm_alloc_readonly (bytes 32);
+    llvm_points_to mp (llvm_term msg);
+    llvm_execute_func [vp, mp];
+    llvm_points_to vp (scalar_val {{ ddAdd v msg }});
+}) (w4_unint_bitwuzla ["reduce_once"]);  // z3 ran past 10 minutes; bitwuzla about 100 s
+mulintt_ov <- llvm_verify m "matrix_mult_intt_generic" [mult_ov, mult_add_ov, invntt_c] false (do {
+    out <- llvm_alloc (llvm_array 4 scalar_t);
+    mm <- llvm_fresh_var "m" (llvm_array 16 (llvm_array 256 i16));
+    mp <- llvm_alloc_readonly (llvm_array 16 scalar_t);
+    llvm_points_to_untyped mp (llvm_term mm);
+    y <- vec4 "y";
+    yp <- vec_ptr true y;
+    llvm_execute_func [out, mp, yp, i32c 4];
+    llvm_points_to_untyped out (llvm_term {{ mulIntt mm y }});
+}) (kpke_solver ["multM", "multAddM", "invNtt"]);
+
+// --- encrypt_cpa(out, msg, r, tmp, ctx, key) == encM (key->t) (key->m) msg r
+print "step: encrypt_cpa == encM";
+let enc_ovs = concat [gencbd_ntt_ov, inner_ov, invntt_c, mulintt_ov, gencbd_ov, vadd_ov, vcmp11_ov,
+                      venc11_ov, cbd_ov, add_ov, ddadd_ov, scmp5_ov, enc5_ov] cleanse_ovs;
+encrypt_ov <- llvm_verify m "encrypt_cpa" enc_ovs false (do {
+    out <- llvm_alloc (bytes 1568);
+    msg <- llvm_fresh_var "msg" (bytes 32);
+    mp <- llvm_alloc_readonly (bytes 32);
+    llvm_points_to mp (llvm_term msg);
+    r <- llvm_fresh_var "r" (bytes 32);
+    rp <- llvm_alloc_readonly (bytes 32);
+    llvm_points_to rp (llvm_term r);
+    tmp <- llvm_alloc (llvm_array 8 scalar_t);
+    ctx <- llvm_alloc ctx_t;
+    t <- vec4 "t";
+    tp <- vec_ptr true t;
+    mm <- llvm_fresh_var "m" (llvm_array 16 (llvm_array 256 i16));
+    mmp <- llvm_alloc_readonly (llvm_array 16 scalar_t);
+    llvm_points_to_untyped mmp (llvm_term mm);
+    key <- key_with false [(8, tp), (9, mmp)];
+    llvm_execute_func [out, mp, rp, tmp, ctx, key];
+    llvm_points_to out (llvm_term {{ encM t mm msg r }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algShake256 2 0 (r # [encE2Nonce] # zero) }});
+    ret1;
+}) (w4_unint_bitwuzla ["cbdMirror", "prf2", "ntt", "invNtt", "innerM", "mulIntt", "addPoly", "ddAdd",
+                       "compressC", "encodeD"]);  // z3 ran past 20 minutes
+
+// --- genkey leaves
+print "step: kpke leaves (genkey)";
+// hash_g(out, d || 4, 33): G (SHA3-512), hash_h(out, ek, 1568): H (SHA3-256),
+// through the trusted EVP overrides.
+hash_g_ov <- llvm_verify m "hash_g" evp_ovs false (do {
+    out <- llvm_alloc (bytes 64);
+    b <- llvm_fresh_var "in" (bytes 33);
+    bp <- llvm_alloc_readonly (bytes 33);
+    llvm_points_to bp (llvm_term b);
+    ctx <- llvm_alloc ctx_t;
+    key <- key_with false [];
+    llvm_execute_func [out, bp, llvm_term {{ 33 : [64] }}, ctx, key];
+    llvm_points_to out (llvm_term {{ hashG b }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algSha3_512 2 0 (hashG b) }});
+    ret1;
+}) (w4_unint_z3 ["hashG"]);
+hash_h_ov <- llvm_verify m "hash_h" evp_ovs false (do {
+    out <- llvm_alloc (bytes 32);
+    b <- llvm_fresh_var "in" (bytes 1568);
+    bp <- llvm_alloc_readonly (bytes 1568);
+    llvm_points_to bp (llvm_term b);
+    ctx <- llvm_alloc ctx_t;
+    key <- key_with false [];
+    llvm_execute_func [out, bp, llvm_term {{ 1568 : [64] }}, ctx, key];
+    llvm_points_to out (llvm_term {{ hashH b }});
+    llvm_points_to ctx (llvm_term {{ ctxMk algSha3_256 2 0 (hashH b # zero) }});
+    ret1;
+}) (w4_unint_z3 ["hashH"]);
+// scalar_encode(out, s, 12) on every input (encode12Any; for reduced s it
+// is ByteEncode12, keyFenc), and vector_encode(out, t, 12, 4).
+enc12_ov <- leaf "scalar_encode" [] (do {
+    s <- poly16 "s";
+    sp <- ro_ptr_to s;
+    out <- llvm_alloc (bytes 384);
+    llvm_execute_func [out, sp, llvm_term {{ 12 : [32] }}];
+    llvm_points_to out (llvm_term {{ encode12Any s }});
+}) w4;
+venc12_ov <- llvm_verify m "vector_encode" [enc12_ov] false (do {
+    a <- vec4 "a";
+    ap <- vec_ptr true a;
+    out <- llvm_alloc (bytes 1536);
+    llvm_execute_func [out, ap, i32c 12, i32c 4];
+    llvm_points_to out (llvm_term {{ join (map encode12Any a) }});
+}) (w4_unint_z3 ["encode12Any"]);
+tadd_ov <- llvm_verify m "matrix_mult_transpose_add_generic" [mult_add_ov] false (do {
+    t0 <- vec4 "t";
+    tp <- vec_ptr false t0;
+    mm <- llvm_fresh_var "m" (llvm_array 16 (llvm_array 256 i16));
+    mp <- llvm_alloc_readonly (llvm_array 16 scalar_t);
+    llvm_points_to_untyped mp (llvm_term mm);
+    s <- vec4 "s";
+    sp <- vec_ptr true s;
+    llvm_execute_func [tp, mp, sp, i32c 4];
+    llvm_points_to_untyped tp (llvm_term {{ transposeAdd t0 mm s }});
+}) (kpke_solver ["multAddM"]);
+
+// The sampling contract (a1_sample.saw states how far it is proved) and
+// matrix_expand, proved again on this load.
+sample_ov <- llvm_unsafe_assume_spec m "sample_scalar" (sample_spec true);
+expand_ov <- llvm_verify m "matrix_expand" (concat evp_ovs [sample_ov]) false expand_spec
+    (w4_unint_z3 ["entry", "entryFills", "blocksUsed", "xofBlocks"]);
+
+// --- genkey(seed, ctx, pubenc, key) with pubenc != NULL: K-PKE.KeyGen
+// (Algorithm 13) plus ML-KEM.KeyGen_internal's H(ek), z and d (Algorithm
+// 16 steps 2-3). Precondition: every matrix entry is filled by its first
+// K = 4 SHAKE128 blocks (genFills).
+print "step: genkey == keyM";
+let key_ovs = concat [hash_g_ov, expand_ov, gencbd_ntt_ov, tadd_ov, venc12_ov, hash_h_ov] cleanse_ovs;
+genkey_ov <- llvm_verify m "genkey" key_ovs false (do {
+    seed <- llvm_fresh_var "seed" (bytes 64);
+    seedp <- llvm_alloc_readonly (bytes 64);
+    llvm_points_to seedp (llvm_term seed);
+    let d = {{ take`{32} seed }};
+    llvm_precond {{ genFills d }};
+    ctx <- llvm_alloc ctx_t;
+    pub <- llvm_alloc (bytes 1568);
+    rp <- llvm_alloc (bytes 32);
+    hp <- llvm_alloc (bytes 32);
+    tp <- llvm_alloc (llvm_array 4 scalar_t);
+    m0 <- llvm_fresh_var "m0" (llvm_array 16 (llvm_array 256 i16));
+    mp <- llvm_alloc (llvm_array 16 scalar_t);
+    llvm_points_to_untyped mp (llvm_term m0);
+    sp <- llvm_alloc (llvm_array 4 scalar_t);
+    zp <- llvm_alloc (bytes 64);
+    key <- key_with true [(6, rp), (7, hp), (8, tp), (9, mp), (10, sp), (11, zp)];
+    llvm_execute_func [seedp, ctx, pub, key];
+    let rho = {{ keyRho d }};
+    let sigma = {{ keySigma d }};
+    let mm = {{ keyMat m0 rho }};
+    let t = {{ keyT mm sigma }};
+    let ek = {{ keyPub t rho }};
+    llvm_points_to rp (llvm_term rho);
+    llvm_points_to_untyped mp (llvm_term mm);
+    llvm_points_to_untyped sp (llvm_term {{ keyS sigma }});
+    llvm_points_to_untyped tp (llvm_term t);
+    llvm_points_to pub (llvm_term ek);
+    llvm_points_to hp (llvm_term {{ hashH ek }});
+    llvm_points_to zp (llvm_term {{ drop`{32} seed # d }});
+    llvm_points_to (llvm_elem key 12) (llvm_elem zp 32);
+    llvm_points_to ctx (llvm_term {{ ctxMk algSha3_256 2 0 (hashH ek # zero) }});
+    ret1;
+}) (w4_unint_bitwuzla ["hashG", "hashH", "entry", "entryFills", "noise", "ntt", "multAddM", "encode12Any"]);
+
+print "a1_kpke_c.saw done";

@@ -1,0 +1,64 @@
+// packing.c pack_sig and unpack_sig (ML-DSA-87) against FIPS 204 sigEncode /
+// sigDecode, with cryptol-specs' own HintBitPack / HintBitUnpack (Algorithms 20, 21).
+//
+// pack_sig is checked on 6 concrete hints (c and z symbolic). This is not a
+// proof for every hint: on a symbolic hint SAW does not finish on this
+// machine (8 GB heap cap, shared with other runs). pack_sig makes 2048
+// conditional stores at the symbolic index k; the goal was still being built
+// after 26 min (4.4 GB), and with enable_smt_array_memory_model the heap
+// reached 8.7 GB in 3 min.
+//
+// unpack_sig is not checked here at all. Symbolic count bytes need path-sat
+// (z3 4.9 GB + SAW 3.2 GB after 12 min, still simulating; 8.1 GB with the
+// array memory model). With the 8 count bytes concrete and the 75 index
+// bytes symbolic, and even with all 83 hint bytes concrete and only c and z
+// symbolic, simulation overflowed the 8 GB heap (550 s) after the seven
+// polyz_unpack overrides. a27_hint_agree.sh checks the bounded HintBitUnpack
+// restatement against cryptol-specs instead; it does not reach the C.
+//
+// polyz_pack is re-proved here as an override, with a27_packing.saw's spec.
+
+enable_experimental;
+import "Packing.cry";
+import "a27_unpack.cry";
+import "a27_hint.cry";
+import Spec87 as Spec;
+
+m <- llvm_load_module "build/a27h/hint.bc";
+let fn name = str_concat "pqcrystals_dilithium5_ref_" name;
+let i8 = llvm_int 8;
+let polys n = llvm_array n (llvm_array 256 (llvm_int 32));
+
+print "== polyz_pack";
+polyz_pack_ov <- llvm_verify m (fn "polyz_pack") [] false (do {
+    a <- llvm_fresh_var "a" (llvm_array 256 (llvm_int 32));
+    pa <- llvm_alloc_readonly (llvm_alias "struct.poly");
+    llvm_points_to pa (llvm_struct_value [llvm_term a]);
+    llvm_precond {{ inRange (-(2^^19 - 1)) (2^^19) a }};
+    r <- llvm_alloc (llvm_array 640 i8);
+    llvm_execute_func [r, pa];
+    llvm_points_to r (llvm_term {{ bitMirror`{20} (2^^19) a }});
+}) z3;
+
+// sig = c || z_0 .. z_6 (640 bytes each) || HintBitPack(h) (83 bytes).
+let pack_case i = do {
+    print (str_concat "== pack_sig case " (show (eval_int i)));
+    llvm_verify m (fn "pack_sig") [polyz_pack_ov] false (do {
+        c <- llvm_fresh_var "c" (llvm_array 64 i8);
+        pc <- llvm_alloc_readonly (llvm_array 64 i8);
+        llvm_points_to pc (llvm_term c);
+        z <- llvm_fresh_var "z" (polys 7);
+        pz <- llvm_alloc_readonly (polys 7);
+        llvm_points_to pz (llvm_term z);
+        llvm_precond {{ all (inRange (-(2^^19 - 1)) (2^^19)) z }};
+        let h = {{ packCases @ (i : [8]) }};
+        ph <- llvm_alloc_readonly (polys 8);
+        llvm_points_to ph (llvm_term h);
+        sig <- llvm_alloc (llvm_array 4627 i8);
+        llvm_execute_func [sig, pc, pz, ph];
+        llvm_points_to sig (llvm_term {{ c # join [bitMirror`{20} (2^^19) zi | zi <- z] # Spec::HintBitPack (hintBits h) }});
+    }) z3;
+};
+
+for (eval_list {{ [0 .. 5] : [6][8] }}) pack_case;
+print "hint.saw: pack_sig on 6 concrete hints matches cryptol-specs sigEncode";

@@ -1,0 +1,12 @@
+module Spec87 =
+    Primitive::Asymmetric::Signature::ML_DSA::Specification where
+
+        type q = 8380417
+        type τ = 60
+        type λ = 256
+        type γ1 = 2 ^^ 19
+        type γ2 = (q - 1) / 32
+        type k = 8
+        type ell = 7
+        type η = 2
+        type ω = 75

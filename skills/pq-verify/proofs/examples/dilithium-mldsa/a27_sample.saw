@@ -1,0 +1,179 @@
+// pq-crystals dilithium ref/ sampling (ML-DSA-87): poly.c, polyvec.c,
+// symmetric-shake.c on one module (build/a27s/sample.bc). With the TRUSTED
+// SHAKE overrides and the ASSUMED full-length rej_* contracts of
+// a27_sample_setup.saw:
+//   dilithium_shake128/256_stream_init   absorb seed || nonce (LE), in that order
+//   rej_uniform, buflen 96 / rej_eta, buflen 16 == rejUniAt / rejEtaAt, every
+//       len <= 256 and every prior array (all loop paths; short buffers only)
+//   rej_uniform 840, 168 / rej_eta 136   == the mirrors on concrete buffers (tests)
+//   polyz_unpack, poly_uniform_gamma1    == zUnpack of the first 640 bytes of
+//       H(seed || nonce)
+//   poly_challenge                       == chalAt on 3 fixed streams with
+//       symbolic sign bytes (tests, not a proof; see below)
+//   polyvec_matrix_expand, polyvecl/polyveck_uniform_eta,
+//   polyvecl_uniform_gamma1              == the per-polynomial contracts with
+//       FIPS 204's nonces, using poly_uniform / poly_uniform_eta as
+//       overrides in their general form (proved case by case in
+//       a27_sample_cases.saw; run.sh fails unless every case passes)
+// a27_sample_check.sh links the mirrors to FIPS 204 Algorithms 29-34.
+
+enable_experimental;
+include "a27_sample_setup.saw";
+import "a27_sample_link.cry";
+
+let step name = print (str_concat "== " name);
+// The solver lines are separate so mutants.sh can switch them.
+let rej_solver fns = w4_unint_bitwuzla fns;
+let glue_solver fns = w4_unint_z3 fns;
+let chal_solver fns = w4_unint_z3 fns;
+
+step "stream128_init";
+s128 <- llvm_verify m (fn "dilithium_shake128_stream_init") [sh128_init, sh128_abs32, sh128_abs2, sh128_fin] false s128_spec (glue_solver []);
+step "stream256_init";
+s256 <- llvm_verify m (fn "dilithium_shake256_stream_init") [sh256_init, sh256_abs64, sh256_abs2, sh256_fin66] false s256_spec (glue_solver []);
+
+// rej_*(r, len, buf, nbytes) on r holding r0: the count, and every entry
+// (written below the count, unchanged above it).
+let rej_spec nbytes out count = do {
+    r0 <- llvm_fresh_var "r0" (llvm_array 256 i32);
+    rp <- llvm_alloc (llvm_array 256 i32);
+    llvm_points_to rp (llvm_term r0);
+    len <- llvm_fresh_var "len" i32;
+    llvm_precond {{ len <= 256 }};
+    (b, bp) <- fresh_ro "buf" nbytes;
+    llvm_execute_func [rp, llvm_term len, bp, llvm_term {{ `nbytes : [32] }}];
+    let outs = eval_list {{ out len r0 b }};
+    for (idx_upto 256) (\i -> llvm_points_to (llvm_elem rp (eval_int i)) (llvm_term (nth outs (eval_int i))));
+    llvm_return (llvm_term {{ count len b }});
+};
+step "rej_uniform buflen 96";
+llvm_verify m "rej_uniform" [] false
+    (rej_spec 96 {{ \len r0 (b : [96]Byte) -> (rejUniAt 0 len r0 b).1 }}
+                 {{ \len (b : [96]Byte) -> (rejUniAt 0 len zero b).0 }}) (rej_solver []);
+step "rej_eta buflen 16";
+llvm_verify m "rej_eta" [] false
+    (rej_spec 16 {{ \len r0 (b : [16]Byte) -> (rejEtaAt 0 len r0 b).1 }}
+                 {{ \len (b : [16]Byte) -> (rejEtaAt 0 len zero b).0 }}) (rej_solver []);
+
+// TESTS (concrete buffers, not proofs): the full lengths the callers pass.
+let rej_test fname nbytes len buf out count = llvm_verify m fname [] false (do {
+    rp <- llvm_alloc (llvm_array 256 i32);
+    llvm_points_to rp (llvm_term {{ zero : [256][32] }});
+    bp <- llvm_alloc_readonly (bytes nbytes);
+    llvm_points_to bp (llvm_term buf);
+    llvm_execute_func [rp, llvm_term len, bp, llvm_term {{ `nbytes : [32] }}];
+    llvm_points_to rp (llvm_term {{ out len buf }});
+    llvm_return (llvm_term {{ count len buf }});
+}) (rej_solver []);
+let uni840 = {{ \len b -> (rejUniAt 0 len zero (b : [840]Byte)).1 }};
+let uni840c = {{ \len b -> (rejUniAt 0 len zero (b : [840]Byte)).0 }};
+let uni168 = {{ \len b -> (rejUniAt 0 len zero (b : [168]Byte)).1 }};
+let uni168c = {{ \len b -> (rejUniAt 0 len zero (b : [168]Byte)).0 }};
+let eta136 = {{ \len b -> (rejEtaAt 0 len zero (b : [136]Byte)).1 }};
+let eta136c = {{ \len b -> (rejEtaAt 0 len zero (b : [136]Byte)).0 }};
+step "rej_* full-length tests";
+for (eval_list {{ [0 .. 3] : [4][8] }}) (\s -> do {
+    rej_test "rej_uniform" 840 {{ 256 : [32] }} {{ testBytes`{840} s }} uni840 uni840c;
+    rej_test "rej_uniform" 168 {{ 100 : [32] }} {{ testBytes`{168} s }} uni168 uni168c;
+    rej_test "rej_eta" 136 {{ 256 : [32] }} {{ testBytes`{136} s }} eta136 eta136c;
+    rej_test "rej_eta" 136 {{ 7 : [32] }} {{ testBytes`{136} s }} eta136 eta136c;
+    return ();
+});
+
+step "polyz_unpack";
+zun <- llvm_verify m (fn "polyz_unpack") [] false (do {
+    v <- llvm_fresh_var "a" (bytes 640);
+    pa <- llvm_alloc_readonly (bytes 640);
+    llvm_points_to pa (llvm_term v);
+    r <- llvm_alloc poly_t;
+    llvm_execute_func [r, pa];
+    llvm_points_to r (poly_val {{ zUnpack v }});
+}) (glue_solver []);
+step "poly_uniform_gamma1";
+gamma_ov <- llvm_verify m (fn "poly_uniform_gamma1") [s256, sh256_sq5, zun] false (do {
+    a <- llvm_alloc poly_t;
+    (seed, sp) <- fresh_ro "seed" 64;
+    nonce <- llvm_fresh_var "nonce" i16;
+    llvm_execute_func [a, sp, llvm_term nonce];
+    llvm_points_to a (poly_val {{ gammaEntry (seed # le16 nonce) }});
+}) (glue_solver ["xof256", "zUnpack"]);
+
+// --- ASSUMED: the general contracts of poly_uniform and poly_uniform_eta.
+// On a stream that fills the entry, each is the union of its 257 case
+// contracts (c1 = 0 .. 256, every value uniC1 / etaC1 can take: the count
+// never exceeds len = 256), which a27_sample_cases.saw proves; run.sh fails
+// unless all of them pass. uniEntry = uniEntryAt (uniC1 blks) blks and
+// uniFills = uniFillsAt (uniC1 blks) blks by definition, likewise eta. On
+// other streams the contract leaves the output unknown; that the C then
+// terminates without a memory error is not proved.
+uni_ov <- llvm_unsafe_assume_spec m (fn "poly_uniform") (uni_spec false 0);
+eta_ov <- llvm_unsafe_assume_spec m (fn "poly_uniform_eta") (eta_spec false 0);
+
+let polyvecl_t = llvm_alias "struct.polyvecl";
+let polyveck_t = llvm_alias "struct.polyveck";
+let vec_val ps = llvm_struct_value [llvm_array_value (map poly_val ps)];
+
+// ExpandA: mat[i].vec[j] = poly_uniform(rho, (i << 8) + j), i.e. stream
+// G(rho || j || i), FIPS 204 A_hat[i][j] = RejNTTPoly(rho || j || i).
+step "polyvec_matrix_expand";
+llvm_verify m (fn "polyvec_matrix_expand") [uni_ov] false (do {
+    mat <- llvm_alloc (llvm_array 8 polyvecl_t);
+    (rho, rp) <- fresh_ro "rho" 32;
+    llvm_precond {{ and [ uniFills (xof128 (rho # [j, i])) | i <- [0 .. 7], j <- [0 .. 6] ] }};
+    llvm_execute_func [mat, rp];
+    let entries = eval_list {{ [ [ uniEntry (xof128 (rho # [j, i])) | j <- [0 .. 6] ] | (i : [8]) <- [0 .. 7] ] }};
+    for (eval_list {{ [0 .. 7] : [8][8] }}) (\i -> do {
+        let row = eval_list (nth entries (eval_int i));
+        llvm_points_to (llvm_elem mat (eval_int i)) (vec_val row);
+    });
+    return ();
+}) (glue_solver ["xof128", "uniEntry", "uniFills"]);
+
+// ExpandS: v->vec[i] = poly_uniform_eta(seed, nonce + i).
+let uniform_eta_vec name n = llvm_verify m (fn name) [eta_ov] false (do {
+    v <- llvm_alloc (if eval_bool {{ (`n : [8]) == 7 }} then polyvecl_t else polyveck_t);
+    (seed, sp) <- fresh_ro "seed" 64;
+    nonce <- llvm_fresh_var "nonce" i16;
+    llvm_precond {{ and [ etaFills (etaBlocks (seed # le16 (nonce + i))) | i <- [0 .. n - 1] ] }};
+    llvm_execute_func [v, sp, llvm_term nonce];
+    llvm_points_to v (vec_val (eval_list {{ [ etaEntry (etaBlocks (seed # le16 (nonce + i))) | i <- [0 .. n - 1] ] }}));
+}) (glue_solver ["xof256", "etaEntry", "etaFills"]);
+step "polyvecl_uniform_eta";
+uniform_eta_vec "polyvecl_uniform_eta" 7;
+step "polyveck_uniform_eta";
+uniform_eta_vec "polyveck_uniform_eta" 8;
+
+// ExpandMask: v->vec[i] = poly_uniform_gamma1(seed, L * nonce + i) (uint16).
+step "polyvecl_uniform_gamma1";
+llvm_verify m (fn "polyvecl_uniform_gamma1") [gamma_ov] false (do {
+    v <- llvm_alloc polyvecl_t;
+    (seed, sp) <- fresh_ro "seed" 64;
+    nonce <- llvm_fresh_var "nonce" i16;
+    llvm_execute_func [v, sp, llvm_term nonce];
+    llvm_points_to v (vec_val (eval_list {{ [ gammaEntry (seed # le16 (7 * nonce + i)) | i <- [0 .. 6] ] }}));
+}) (glue_solver ["xof256", "gammaEntry"]);
+
+// poly_challenge: TESTS, not a proof. SAW does not decide the rejection
+// branches on a symbolic stream (path satisfiability checking does not see a
+// Cryptol precondition, and What4's range analysis does not bound x mod n),
+// so the paths multiply until SAW passes 8 GB. Each test fixes the bytes
+// after the eight sign bytes, which stay symbolic: the sign handling is
+// proved for every sign value on those streams. The pattern patOf is
+// computed from the fixed bytes. What4 evaluation makes the fixed bytes
+// literals, so the C's branches on them are concrete. It stays on from here,
+// so this block comes last.
+enable_what4_eval;
+let chal_test s = llvm_verify m (fn "poly_challenge") [sh256_init, sh256_abs64, sh256_fin64, sh256c_sq0, sh256c_sq1] false (do {
+    c <- llvm_alloc poly_t;
+    (seed, sp) <- fresh_ro "seed" 64;
+    llvm_ghost_value x256c_key {{ seed # (zero : [2][8]) }};
+    sg <- llvm_fresh_var "signs" (bytes 8);
+    let blks = {{ split (sg # chalTestRest s) : Blk256c }};
+    llvm_ghost_value x256c_out blks;
+    llvm_execute_func [c, sp];
+    llvm_points_to c (poly_val {{ chalAt (patOf (split (zero # chalTestRest s))) blks }});
+}) (chal_solver []);
+step "poly_challenge tests";
+for (eval_list {{ [0 .. 2] : [3][8] }}) chal_test;
+
+print "sample.saw: sampling layer proved";

@@ -1,0 +1,55 @@
+/*
+ * Bit-exact Cryptol transcription of OpenSSL's base multiplication
+ * (scalar_mult_generic, scalar_mult_add_generic, inner_product_generic in
+ * crypto/ml_kem/ml_kem.c), same widths and wrap-around as the C. Kept out
+ * of Mirror.cry so run.sh's cached NTT lemma pass (hashed on Mirror.cry)
+ * stays valid. One coefficient pair is a named function, so the array
+ * proofs can leave it uninterpreted.
+ */
+module MultMirror where
+
+import Mirror
+
+// kModRoots[i] = 17^(2 BitRev7(i) + 1) mod q, as the uint32_t `zetapow`.
+root16 : [7] -> [16]
+root16 i = zext (kModRoots @ i)
+
+// *curr++ = reduce(l0 * r0 + reduce(l1 * r1) * zetapow);
+multLo : [7] -> [16] -> [16] -> [16] -> [16] -> [16]
+multLo i a0 a1 b0 b1 =
+  reduce (zext a0 * zext b0 + zext (reduce (zext a1 * zext b1)) * zext (root16 i))
+
+// *curr++ = reduce(l0 * r1 + l1 * r0);
+multHi : [16] -> [16] -> [16] -> [16] -> [16]
+multHi a0 a1 b0 b1 = reduce (zext a0 * zext b1 + zext a1 * zext b0)
+
+// *c0 = reduce(*c0 + l0 * r0 + reduce(l1 * r1) * zetapow);
+multAddLo : [7] -> [16] -> [16] -> [16] -> [16] -> [16] -> [16]
+multAddLo i c a0 a1 b0 b1 =
+  reduce (zext c + zext a0 * zext b0 + zext (reduce (zext a1 * zext b1)) * zext (root16 i))
+
+// *c1 = reduce(*c1 + l0 * r1 + l1 * r0);
+multAddHi : [16] -> [16] -> [16] -> [16] -> [16] -> [16]
+multAddHi c a0 a1 b0 b1 = reduce (zext c + zext a0 * zext b1 + zext a1 * zext b0)
+
+// scalar_mult_generic(out, a, b)
+multM : Poly16 -> Poly16 -> Poly16
+multM a b = join [ pair i | i <- [0 .. 127 : [7]] ]
+  where
+    pair i = [ multLo i (a @ j) (a @ (j + 1)) (b @ j) (b @ (j + 1))
+             , multHi (a @ j) (a @ (j + 1)) (b @ j) (b @ (j + 1)) ]
+      where j = 2 * (zext i : [9])
+
+// scalar_mult_add_generic(out, a, b) with out = c on entry
+multAddM : Poly16 -> Poly16 -> Poly16 -> Poly16
+multAddM c a b = join [ pair i | i <- [0 .. 127 : [7]] ]
+  where
+    pair i = [ multAddLo i (c @ j) (a @ j) (a @ (j + 1)) (b @ j) (b @ (j + 1))
+             , multAddHi (c @ (j + 1)) (a @ j) (a @ (j + 1)) (b @ j) (b @ (j + 1)) ]
+      where j = 2 * (zext i : [9])
+
+// inner_product_generic(out, as, bs, 4)
+innerM : [4]Poly16 -> [4]Poly16 -> Poly16
+innerM as bs =
+  multAddM (multAddM (multAddM (multM (as @ 0) (bs @ 0)) (as @ 1) (bs @ 1)) (as @ 2) (bs @ 2))
+           (as @ 3) (bs @ 3)

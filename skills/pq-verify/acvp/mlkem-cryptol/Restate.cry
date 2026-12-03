@@ -1,0 +1,83 @@
+// Independent transcription of FIPS 203 Algorithms 9 to 12, written from the
+// FIPS pseudocode without reading the cryptol-specs text. run.sh proves it
+// equal to cryptol-specs, so a slip in either one shows up as a counterexample.
+// Loops are expressed as a fold over the (len, start, i) schedule of the
+// in-place pseudocode. Within one (len, start) block the butterflies touch
+// disjoint index pairs, so computing every output index at once is the same
+// as the sequential inner loop.
+module Restate where
+
+import Primitive::Asymmetric::KEM::ML_KEM::Instantiations::ML_KEM1024 as Spec
+import submodule Spec::NTT as SpecNTT
+
+type Zq = Z 3329
+zeta : Zq
+zeta = 17
+
+// BitRev7: reverse the 7-bit binary representation of i.
+bitrev7 : Integer -> Integer
+bitrev7 i = sum [ ((i / 2 ^^ k) % 2) * 2 ^^ (6 - k) | k <- [0 .. 6 : Integer] ]
+
+zpow : Integer -> Zq
+zpow e = zeta ^^ e
+
+// Block schedule, forward: len = 128, 64, ..., 2; start = 0, 2len, ... ; i = 1..127
+fwdSched : [127](Integer, Integer, Integer)
+fwdSched = take`{127} sched where
+    sched = [(128, 0, 1)] # [ nxt b | b <- sched ]
+    nxt (len, start, i) = if start + 2 * len < 256 then (len, start + 2 * len, i + 1)
+                          else (len / 2, 0, i + 1)
+
+// Block schedule, inverse: len = 2, 4, ..., 128; i = 127 down to 1
+invSched : [127](Integer, Integer, Integer)
+invSched = take`{127} sched where
+    sched = [(2, 0, 127)] # [ nxt b | b <- sched ]
+    nxt (len, start, i) = if start + 2 * len < 256 then (len, start + 2 * len, i - 1)
+                          else (len * 2, 0, i - 1)
+
+// Algorithm 9
+NTT9 : [256]Zq -> [256]Zq
+NTT9 f = foldl step f fwdSched where
+    step fh (len, start, i) =
+        [ if inLo j then fh @ j + z * fh @ (j + len)
+           | inHi j then fh @ (j - len) - z * fh @ j
+           else fh @ j
+        | j <- [0 .. 255 : Integer] ]
+      where
+        z = zpow (bitrev7 i)
+        inLo j = (j >= start) && (j < start + len)
+        inHi j = (j >= start + len) && (j < start + 2 * len)
+
+// Algorithm 10
+NTTInv10 : [256]Zq -> [256]Zq
+NTTInv10 f = [ x * 3303 | x <- foldl step f invSched ] where
+    step fh (len, start, i) =
+        [ if inLo j then fh @ j + fh @ (j + len)
+           | inHi j then z * (fh @ j - fh @ (j - len))
+           else fh @ j
+        | j <- [0 .. 255 : Integer] ]
+      where
+        z = zpow (bitrev7 i)
+        inLo j = (j >= start) && (j < start + len)
+        inHi j = (j >= start + len) && (j < start + 2 * len)
+
+// Algorithm 12
+BaseCaseMultiply12 : Zq -> Zq -> Zq -> Zq -> Zq -> [2]Zq
+BaseCaseMultiply12 a0 a1 b0 b1 gamma = [ a0 * b0 + a1 * b1 * gamma, a0 * b1 + a1 * b0 ]
+
+// Algorithm 11
+MultiplyNTTs11 : [256]Zq -> [256]Zq -> [256]Zq
+MultiplyNTTs11 f g = join [ BaseCaseMultiply12 (f @ (2*i)) (f @ (2*i+1)) (g @ (2*i)) (g @ (2*i+1))
+                                                (zpow (2 * bitrev7 i + 1))
+                          | i <- [0 .. 127 : Integer] ]
+
+// Sanity: restated zeta powers and bitrev7 agree with their definitions
+// BitRev7 in the spec is private; check mine against bit-vector reverse
+property bitrev7_ok = and [ bitrev7 (toInteger i) == toInteger (reverse i) | i <- [0 .. 127 : [7]] ]
+
+property ntt_eq (f : [256]Zq) = NTT9 f == SpecNTT::NTT f
+property inv_eq (f : [256]Zq) = NTTInv10 f == SpecNTT::NTTInv f
+property bcm_eq a0 a1 b0 b1 g = BaseCaseMultiply12 a0 a1 b0 b1 g == SpecNTT::BaseCaseMultiply a0 a1 b0 b1 g
+property mul_eq (f : [256]Zq) (g : [256]Zq) = MultiplyNTTs11 f g == SpecNTT::MultiplyNTTs f g
+// Roundtrips of the restated algorithms
+property rt (f : [256]Zq) = NTTInv10 (NTT9 f) == f

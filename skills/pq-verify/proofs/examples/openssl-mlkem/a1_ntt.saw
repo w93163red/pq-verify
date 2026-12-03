@@ -1,0 +1,59 @@
+// ossl_ml_kem_scalar_ntt_generic / ossl_ml_kem_scalar_inverse_ntt_generic
+// against FIPS 203 NTT / NTTInv (cryptol-specs SpecNTT::NTT, SpecNTT::NTTInv).
+//
+// Result: for every s with all s[i] < 3329,
+//   C(s) == ntt s                    (llvm_verify, no precondition needed)
+//   ntt s == specNtt s               (Cryptol theorem chain below)
+// and likewise for the inverse. specNtt s = fromSpec (SpecNTT::NTT (toSpec s)).
+
+import "Mirror.cry";
+import "Layers.cry";
+
+m <- llvm_load_module "build/ml_kem.bc";
+
+// One postcondition per coefficient, so SAW poses 256 small goals. On a
+// correct build each one simplifies away; on a broken one the solver finds a
+// counterexample in minutes, where a single 256-element goal never returns.
+let poly_inplace f = do {
+    s <- llvm_fresh_var "s" (llvm_array 256 (llvm_int 16));
+    p <- llvm_alloc (llvm_alias "struct.ossl_ml_kem_scalar_st");
+    llvm_points_to p (llvm_struct_value [llvm_term s]);
+    llvm_execute_func [p];
+    let out = {{ f s }};
+    for (eval_list {{ [0 .. 255] : [256][8] }}) (\i ->
+        llvm_points_to (llvm_elem (llvm_field p "c") (eval_int i)) (llvm_term {{ out @ i }}));
+    return ();
+};
+
+reduce_once_ov <- llvm_verify m "reduce_once" [] false (do {
+    x <- llvm_fresh_var "x" (llvm_int 16);
+    llvm_execute_func [llvm_term x];
+    llvm_return (llvm_term {{ reduce_once x }});
+}) z3;
+
+reduce_ov <- llvm_verify m "reduce" [] false (do {
+    x <- llvm_fresh_var "x" (llvm_int 32);
+    llvm_execute_func [llvm_term x];
+    llvm_return (llvm_term {{ reduce x }});
+}) z3;
+
+let arith = ["reduce", "reduce_once"];
+
+ntt_c <- time (llvm_verify m "ossl_ml_kem_scalar_ntt_generic"
+    [reduce_ov, reduce_once_ov] false (poly_inplace {{ ntt }}) (w4_unint_z3 arith));
+
+// scalar_mult_const has one caller, so clang folds kInverseDegree into its
+// body; the bitcode ignores the second argument.
+scalar_mult_const_c <- llvm_verify m "scalar_mult_const" [reduce_ov] false (do {
+    s <- llvm_fresh_var "s" (llvm_array 256 (llvm_int 16));
+    p <- llvm_alloc (llvm_alias "struct.ossl_ml_kem_scalar_st");
+    llvm_points_to p (llvm_struct_value [llvm_term s]);
+    llvm_execute_func [p, llvm_term {{ 3303 : [16] }}];
+    llvm_points_to p (llvm_struct_value [llvm_term {{ scalarMultConst 3303 s }}]);
+}) (w4_unint_z3 arith);
+
+invntt_c <- time (llvm_verify m "ossl_ml_kem_scalar_inverse_ntt_generic"
+    [reduce_ov, reduce_once_ov, scalar_mult_const_c] false (poly_inplace {{ invNtt }})
+    (w4_unint_z3 (concat arith ["scalarMultConst"])));
+
+include "a1_ntt_math.saw";

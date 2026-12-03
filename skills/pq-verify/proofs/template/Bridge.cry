@@ -1,0 +1,17 @@
+// Bridge between the implementation's representation and the spec's Z q.
+// The spec (cryptol-specs ML-KEM) works on Z 3329; the code keeps signed
+// 16-bit coefficients. toZ maps one to the other.
+module Bridge where
+
+type q = 3329
+
+toZ : [16] -> Z q
+toZ x = fromInteger (toSignedInteger x)
+
+// The range the C promises for a reduced coefficient: -(q-1)/2 .. (q-1)/2.
+centered : [16] -> Bit
+centered x = (x <=$ 1664) && (x >=$ -1664)
+
+// Postcondition of barrett_reduce, stated against the spec type.
+reduceOk : [16] -> [16] -> Bit
+reduceOk a r = (toZ r == toZ a) && centered r

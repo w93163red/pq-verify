@@ -1,0 +1,46 @@
+/*
+ * Mirrors of OpenSSL compress / decompress (ml_kem.c), and their link to
+ * FIPS 203 Compress_d / Decompress_d. The spec computes with Rational, which
+ * SAW cannot evaluate, so the link is checked by `:exhaust` over every input
+ * (4096 or 2^d cases per width).
+ */
+module Compress where
+
+import SpecPrivate as Spec
+
+compressC : [16] -> [32] -> [16]
+compressC x bits = drop (q2 && ((1 << bits) - 1))
+  where
+    shifted   = (zext x : [32]) << bits
+    prod      = (zext shifted : [64]) * 5039
+    quotient  = drop (prod >> 24) : [32]
+    remainder = shifted - quotient * 3329
+    q1 = quotient + (if 1664 < remainder then 1 else 0)
+    q2 = q1 + (if 3329 + 1664 < remainder then 1 else 0)
+
+decompressC : [16] -> [32] -> [16]
+decompressC x bits = drop (lower + (remainder >> (bits - 1)))
+  where
+    prod      = (zext x : [32]) * 3329
+    power     = (1 : [32]) << bits
+    remainder = prod && (power - 1)
+    lower     = prod >> bits
+
+specCompress : {d} (d < 12) => [16] -> [16]
+specCompress x = zext (Spec::Compress`{d} (fromInteger (toInteger x)))
+
+specDecompress : {d} (d < 12) => [16] -> [16]
+specDecompress y = fromInteger (fromZ (Spec::Decompress`{d} (drop y)))
+
+compressOK : {d} (d < 12) => [12] -> Bit
+compressOK x = zext x < (3329 : [16]) ==> compressC (zext x) `d == specCompress`{d} (zext x)
+
+decompressOK : {d} (d < 12) => [d] -> Bit
+decompressOK y = decompressC (zext y) `d == specDecompress`{d} (zext y)
+
+property compress1OK    = compressOK`{1}
+property compress5OK    = compressOK`{5}
+property compress11OK   = compressOK`{11}
+property decompress1OK  = decompressOK`{1}
+property decompress5OK  = decompressOK`{5}
+property decompress11OK = decompressOK`{11}

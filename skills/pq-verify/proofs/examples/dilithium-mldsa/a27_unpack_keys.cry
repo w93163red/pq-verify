@@ -1,0 +1,62 @@
+/*
+ * packing.c's key coders (pack_pk, unpack_pk, pack_sk, unpack_sk) against
+ * FIPS 204 pkEncode / pkDecode / skEncode / skDecode (Algorithms 22-25),
+ * ML-DSA-87: k = 8, l = 7.
+ */
+module a27_unpack_keys where
+
+import Spec87 as Spec
+import Packing
+import a27_unpack
+
+type Poly = [256][32]
+
+/* What the C writes: the fields in spec order, each through the
+ * per-polynomial packer or decoder (proved separately). */
+
+pkMirror : [32][8] -> [8]Poly -> [2592][8]
+pkMirror rho t1 = rho # join [simpleMirror`{10} t | t <- t1]
+
+pkUnMirror : [2592][8] -> ([32][8], [8]Poly)
+pkUnMirror pk = (take`{32} pk, [simpleUnMirror`{10} b | b <- split`{8} (drop`{32} pk)])
+
+skMirror : [32][8] -> [32][8] -> [64][8] -> [7]Poly -> [8]Poly -> [8]Poly -> [4896][8]
+skMirror rho key tr s1 s2 t0 =
+  rho # key # tr # join [bitMirror`{3} 2 s | s <- s1] # join [bitMirror`{3} 2 s | s <- s2]
+  # join [bitMirror`{13} 4096 t | t <- t0]
+
+skS1Bytes : [4896][8] -> [7][96][8]
+skS1Bytes sk = split (take`{672} (drop`{128} sk))
+skS2Bytes : [4896][8] -> [8][96][8]
+skS2Bytes sk = split (take`{768} (drop`{800} sk))
+skT0Bytes : [4896][8] -> [8][416][8]
+skT0Bytes sk = split (drop`{1568} sk)
+
+skUnMirror : [4896][8] -> ([32][8], [32][8], [64][8], [7]Poly, [8]Poly, [8]Poly)
+skUnMirror sk =
+  ( take`{32} sk, take`{32} (drop`{32} sk), take`{64} (drop`{64} sk)
+  , [bitUnMirror`{3} 2 b | b <- skS1Bytes sk]
+  , [bitUnMirror`{3} 2 b | b <- skS2Bytes sk]
+  , [bitUnMirror`{13} 4096 b | b <- skT0Bytes sk] )
+
+/* The four statements. Encoders: under the ranges the spec assumes.
+ * Decoders: on every input. */
+
+pkOk : [32][8] -> [8]Poly -> Bit
+pkOk rho t1 = all (inRange 0 1023) t1 ==> Spec::pkEncode rho (map sints t1) == pkMirror rho t1
+
+pkUnOk : [2592][8] -> Bit
+pkUnOk pk = d.0 == m.0 /\ d.1 == map sints m.1
+  where d = Spec::pkDecode pk
+        m = pkUnMirror pk
+
+skOk : [32][8] -> [32][8] -> [64][8] -> [7]Poly -> [8]Poly -> [8]Poly -> Bit
+skOk rho key tr s1 s2 t0 =
+  (all (inRange (-2) 2) s1 /\ all (inRange (-2) 2) s2 /\ all (inRange (-4095) 4096) t0) ==>
+  Spec::skEncode rho key tr (map sints s1) (map sints s2) (map sints t0) == skMirror rho key tr s1 s2 t0
+
+skUnOk : [4896][8] -> Bit
+skUnOk sk = d.0 == m.0 /\ d.1 == m.1 /\ d.2 == m.2
+            /\ d.3 == map sints m.3 /\ d.4 == map sints m.4 /\ d.5 == map sints m.5
+  where d = Spec::skDecode sk
+        m = skUnMirror sk
